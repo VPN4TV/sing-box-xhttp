@@ -213,6 +213,17 @@ func (s *CommandServer) CloseService() error {
 
 func (s *CommandServer) WriteMessage(level int32, message string) {
 	s.StartedService.WriteMessage(log.Level(level), message)
+	// VPN4TV: the platform's own lines are kept whatever their level (kept_lines.go).
+	if log.Level(level) > log.LevelWarn {
+		s.StartedService.KeepLine(message)
+	}
+}
+
+// KeptLines (VPN4TV): the service's newest warnings and errors and the
+// platform's own lines, oldest first, "15:04:05 <line>" each; empty when there
+// are none. For a journal kept on the device's storage (Apple's RunJournal).
+func (s *CommandServer) KeptLines() string {
+	return s.StartedService.KeptLines()
 }
 
 func (s *CommandServer) SetError(message string) {

@@ -66,6 +66,9 @@ type StartedService struct {
 	urlTestObserver         *observable.Observer[struct{}]
 	clashModeSubscriber     *observable.Subscriber[struct{}]
 	clashModeObserver       *observable.Observer[struct{}]
+
+	// VPN4TV: warnings and errors kept apart from the log (kept_lines.go).
+	kept keptLines
 }
 
 type ServiceOptions struct {
@@ -1878,6 +1881,7 @@ func (s *StartedService) WriteMessage(level log.Level, message string) {
 	}
 	s.logAccess.Unlock()
 	s.logSubscriber.Emit(item)
+	s.kept.keep(level, message)
 	if s.debug {
 		s.handler.WriteDebugMessage(message)
 	}
