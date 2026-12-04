@@ -429,6 +429,12 @@ func processParentIsApplication(process windows.Handle, expectedApplication wind
 		if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
 			return false, nil
 		}
+		// VPN4TV: a parent this user may not even query (a SYSTEM process: the Task Scheduler, a service,
+		// a management agent that started the app) is not the application, which runs as the same user
+		// and always opens. Failing here left the app without its service (Windows 11, 2026-12-04).
+		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			return false, nil
+		}
 		return false, E.Cause(err, "open named pipe client parent")
 	}
 	defer windows.CloseHandle(parentProcess)
