@@ -86,10 +86,14 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 		Header: defaultClientHeader,
 		Host:   c.host,
 	}
+	// VPN4TV: a stream the server never answers says so in the log, in builds
+	// with the vpn4tv_probe tag only (no_answer_probe.go); a no-op otherwise.
+	ctx, answered := watchAnswer(ctx, c.serverAddr)
 	request = request.WithContext(ctx)
 	conn := newLateGunConn(pipeInWriter)
 	go func() {
 		response, err := c.transport.RoundTrip(request)
+		answered()
 		if err != nil {
 			conn.setup(nil, err)
 		} else if response.StatusCode != 200 {
