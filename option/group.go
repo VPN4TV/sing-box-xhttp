@@ -15,4 +15,6 @@ type URLTestOutboundOptions struct {
 	Tolerance                 uint16             `json:"tolerance,omitempty"`
 	IdleTimeout               badoption.Duration `json:"idle_timeout,omitempty"`
 	InterruptExistConnections bool               `json:"interrupt_exist_connections,omitempty"`
+	// VPN4TV: the picked server is not checked for carrying data (protocol/group/urltest_data_check.go).
+	DisableDataCheck bool `json:"disable_data_check,omitempty"`
 }

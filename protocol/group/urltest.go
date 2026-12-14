@@ -46,6 +46,7 @@ type URLTest struct {
 	idleTimeout                  time.Duration
 	group                        *URLTestGroup
 	interruptExternalConnections bool
+	disableDataCheck             bool
 }
 
 func NewURLTest(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.URLTestOutboundOptions) (adapter.Outbound, error) {
@@ -61,6 +62,7 @@ func NewURLTest(ctx context.Context, router adapter.Router, logger log.ContextLo
 		tolerance:                    options.Tolerance,
 		idleTimeout:                  time.Duration(options.IdleTimeout),
 		interruptExternalConnections: options.InterruptExistConnections,
+		disableDataCheck:             options.DisableDataCheck,
 	}
 	if len(outbound.tags) == 0 {
 		return nil, E.New("missing tags")
@@ -80,6 +82,9 @@ func (s *URLTest) Start() error {
 	group, err := NewURLTestGroup(s.ctx, s.outbound, s.logger, outbounds, s.link, s.interval, s.tolerance, s.idleTimeout, s.interruptExternalConnections)
 	if err != nil {
 		return err
+	}
+	if !s.disableDataCheck {
+		group.EnableDataCheck()
 	}
 	s.group = group
 	return nil
@@ -131,6 +136,8 @@ func (s *URLTest) InterfaceUpdated() {
 	if group.pause.IsDevicePaused() || group.pause.IsNetworkPaused() {
 		return
 	}
+	// VPN4TV: what was learned about the servers' data belongs to the network that is gone.
+	group.forgetDataChecks()
 	go group.CheckOutbounds(true)
 }
 
@@ -221,6 +228,12 @@ type URLTestGroup struct {
 	close                        chan struct{}
 	started                      bool
 	lastActive                   common.TypedValue[time.Time]
+	// VPN4TV: the data check of the picked server (urltest_data_check.go); off while dataTest is nil.
+	dataTest    func(ctx context.Context, detour N.Dialer) error
+	dataPenalty time.Duration
+	dataAccess  sync.Mutex
+	dataFailed  map[string]dataFailure
+	dataPassed  map[string]time.Time
 }
 
 func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManager, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, tolerance uint16, idleTimeout time.Duration, interruptExternalConnections bool) (*URLTestGroup, error) {
@@ -323,14 +336,14 @@ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
 	var minOutbound adapter.Outbound
 	switch network {
 	case N.NetworkTCP:
-		if cur := g.loadSelectedTCP(); cur != nil {
+		if cur := g.loadSelectedTCP(); cur != nil && !g.dataLeftOut(RealTag(cur)) {
 			if history := g.history.LoadURLTestHistory(RealTag(cur)); history != nil {
 				minOutbound = cur
 				minDelay = history.Delay
 			}
 		}
 	case N.NetworkUDP:
-		if cur := g.loadSelectedUDP(); cur != nil {
+		if cur := g.loadSelectedUDP(); cur != nil && !g.dataLeftOut(RealTag(cur)) {
 			if history := g.history.LoadURLTestHistory(RealTag(cur)); history != nil {
 				minOutbound = cur
 				minDelay = history.Delay
@@ -339,6 +352,9 @@ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
 	}
 	for _, detour := range g.outbounds {
 		if !common.Contains(detour.Network(), network) {
+			continue
+		}
+		if g.dataLeftOut(RealTag(detour)) {
 			continue
 		}
 		history := g.history.LoadURLTestHistory(RealTag(detour))
@@ -412,6 +428,11 @@ func (g *URLTestGroup) urlTest(ctx context.Context, force bool) (map[string]uint
 		if checked[realTag] {
 			continue
 		}
+		// VPN4TV: a server left out by the data check is not probed until its time is up:
+		// the probe would only say again that it answers.
+		if g.dataLeftOut(realTag) {
+			continue
+		}
 		history := g.history.LoadURLTestHistory(realTag)
 		if !force && history != nil && time.Since(history.Time) < g.interval {
 			continue
@@ -443,7 +464,7 @@ func (g *URLTestGroup) urlTest(ctx context.Context, force bool) (map[string]uint
 		})
 	}
 	b.Wait()
-	g.performUpdateCheck()
+	g.pickChecked()
 	return result, nil
 }
 
