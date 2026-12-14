@@ -3,6 +3,9 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"net/netip"
+	"sync"
+	"time"
 
 	"github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
@@ -36,6 +39,86 @@ type Instance struct {
 	logFactory            log.Factory
 	// VPN4TV: bridge configs carried by the profile, started with the instance.
 	bridgeConfig *vpn4tvbridge.Config
+	// VPN4TV: the outbounds to the bridges by port, and the servers with a
+	// probe on its way (bridgeServerConnected).
+	bridgeServerTags map[int]string
+	probeAccess      sync.Mutex
+	probePending     map[string]bool
+}
+
+// VPN4TV: how long after a bridge's client has connected its server is
+// probed: a round's probe refused just before it has ended by then and cannot
+// erase the answer, and connections of one server within it are one probe.
+const bridgeProbeSettle = 700 * time.Millisecond
+
+// VPN4TV: the tags of the socks outbounds to this machine, by port: the
+// outbounds to the bridges.
+func bridgeServerTags(options option.Options) map[int]string {
+	tags := make(map[int]string)
+	for _, outbound := range options.Outbounds {
+		socksOptions, isSOCKS := outbound.Options.(*option.SOCKSOutboundOptions)
+		if !isSOCKS || outbound.Tag == "" || socksOptions.ServerPort == 0 {
+			continue
+		}
+		address, err := netip.ParseAddr(socksOptions.Server)
+		if err != nil || !address.IsLoopback() {
+			continue
+		}
+		tags[int(socksOptions.ServerPort)] = outbound.Tag
+	}
+	return tags
+}
+
+// VPN4TV: the client of the bridge endpoint on port has connected to its
+// server (TrustTunnel: at a start and after every lost connection). Its SOCKS
+// listener serves only while it is connected, so a probe of a round that found
+// it otherwise left the server without a delay, out of "auto" and with a dash
+// in the list until a later round, five minutes. On the desktop the client
+// starts after the core, whose first round therefore always came first; and a
+// session that sat idle for some minutes is dropped by the network on the way
+// (a NAT) without a word, which the client learns from the next request, the
+// probe of an idle server: its health check goes unanswered for 7 s, then it
+// reconnects (measured on Android, 2026-12-13). The server is probed again,
+// alone, as the URLTest command does for one outbound. As Android's
+// ConnectedProbes.
+func (i *Instance) bridgeServerConnected(port int) {
+	tag, loaded := i.bridgeServerTags[port]
+	if !loaded {
+		return
+	}
+	i.probeAccess.Lock()
+	if i.probePending[tag] {
+		i.probeAccess.Unlock()
+		return
+	}
+	if i.probePending == nil {
+		i.probePending = make(map[string]bool)
+	}
+	i.probePending[tag] = true
+	i.probeAccess.Unlock()
+	time.AfterFunc(bridgeProbeSettle, func() {
+		i.probeAccess.Lock()
+		delete(i.probePending, tag)
+		i.probeAccess.Unlock()
+		select {
+		case <-i.ctx.Done():
+			return
+		default:
+		}
+		outbound, loaded := i.outboundManager.Outbound(tag)
+		if !loaded {
+			return
+		}
+		delay, err := urltest.URLTest(i.ctx, "", outbound)
+		if err != nil {
+			i.urlTestHistoryStorage.DeleteURLTestHistory(tag)
+			return
+		}
+		i.urlTestHistoryStorage.StoreURLTestHistory(tag, &adapter.URLTestHistory{
+			Time:  time.Now(),
+			Delay: delay,
+		})
+	})
 }
 
 func (s *StartedService) CheckConfig(ctx context.Context, configContent string) error {
@@ -144,6 +227,9 @@ func (s *StartedService) newInstance(ctx context.Context, profileContent string,
 		urlTestHistoryStorage: urlTestHistoryStorage,
 		bridgeConfig:          bridgeConfig,
 	}
+	if !bridgeConfig.IsEmpty() {
+		i.bridgeServerTags = bridgeServerTags(options)
+	}
 	boxInstance, err := box.New(box.Options{
 		Context:           ctx,
 		Options:           options,
@@ -197,6 +283,8 @@ func (i *Instance) Start() error {
 	if networkManager := service.FromContext[adapter.NetworkManager](i.ctx); networkManager != nil {
 		vpn4tvbridge.ProtectHook = networkManager.AutoDetectInterfaceFunc()
 	}
+	// Before the bridges start: a client may connect at any moment after.
+	vpn4tvbridge.SetTrustTunnelConnectedHook(i.bridgeServerConnected)
 	// Bridges must listen before sing-box dials its socks outbounds.
 	if err := vpn4tvbridge.Start(i.bridgeConfig); err != nil {
 		return err

@@ -334,6 +334,71 @@ type trustTunnelProcess struct {
 }
 
 var (
+	trustTunnelHookMu      sync.Mutex
+	trustTunnelConnectedFn func(port int)
+)
+
+// SetTrustTunnelConnectedHook installs what hears the port of an endpoint's
+// SOCKS listener each time its client has connected to the endpoint, the
+// first time and after a lost connection. Until then the listener refuses
+// every request (the kill switch), so a delay probe of the core that came
+// first found the server dead; the daemon probes it again
+// (daemon.Instance.bridgeServerConnected). The hook runs on the goroutine
+// that reads the client's output and must return at once.
+func SetTrustTunnelConnectedHook(hook func(port int)) {
+	trustTunnelHookMu.Lock()
+	trustTunnelConnectedFn = hook
+	trustTunnelHookMu.Unlock()
+}
+
+func trustTunnelConnected(port int) {
+	trustTunnelHookMu.Lock()
+	hook := trustTunnelConnectedFn
+	trustTunnelHookMu.Unlock()
+	if hook != nil {
+		hook(port)
+	}
+}
+
+// A line of the client that never ends is not kept beyond this.
+const trustTunnelLineLimit = 64 * 1024
+
+// trustTunnelOutput passes a client's output on to the daemon's own, as
+// before, and reports each line that says the client has connected.
+type trustTunnelOutput struct {
+	port      int
+	sink      func([]byte)
+	connected func(port int)
+	pending   []byte
+}
+
+func (o *trustTunnelOutput) Write(p []byte) (int, error) {
+	o.sink(p)
+	o.pending = append(o.pending, p...)
+	for {
+		end := bytes.IndexByte(o.pending, '\n')
+		if end < 0 {
+			break
+		}
+		if trustTunnelConnectedLine(o.pending[:end]) {
+			o.connected(o.port)
+		}
+		o.pending = o.pending[end+1:]
+	}
+	if len(o.pending) > trustTunnelLineLimit {
+		o.pending = o.pending[:0]
+	}
+	return len(p), nil
+}
+
+// The client's own line for the state, at its "info" level:
+// "13.12.2026 22:11:48.260 INFO  [1234] VPNCORE raise_state: [0] VPN_SS_CONNECTED".
+func trustTunnelConnectedLine(line []byte) bool {
+	line = bytes.TrimRight(line, "\r \t")
+	return bytes.HasSuffix(line, []byte(" VPN_SS_CONNECTED")) && bytes.Contains(line, []byte("raise_state"))
+}
+
+var (
 	trustTunnelMu        sync.Mutex
 	trustTunnelProcesses []*trustTunnelProcess
 )
@@ -396,8 +461,18 @@ func StartTrustTunnel(configJSON string) error {
 		}
 		command := exec.Command(binary, "-c", configPath, "-l", "info")
 		command.Dir = workDir
-		command.Stdout = os.Stderr
-		command.Stderr = os.Stderr
+		// One writer for both: the client's lines come one Write at a time.
+		output := &trustTunnelOutput{
+			port:      endpoint.Port,
+			sink:      func(p []byte) { _, _ = os.Stderr.Write(p) },
+			connected: trustTunnelConnected,
+		}
+		command.Stdout = output
+		command.Stderr = output
+		// The output now goes through a pipe, and Wait waits for it to
+		// close: not for ever, should anything else hold it open after the
+		// client has ended.
+		command.WaitDelay = 3 * time.Second
 		if err := command.Start(); err != nil {
 			_ = os.Remove(configPath)
 			stopTrustTunnelLocked()

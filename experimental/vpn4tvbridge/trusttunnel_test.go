@@ -56,3 +56,56 @@ func TestDecodeDeepLink(t *testing.T) {
 		}
 	}
 }
+
+// The client's output goes on as it came, and each line that says the client
+// has connected is reported with the endpoint's port, however the lines are
+// cut into writes.
+func TestTrustTunnelOutputReportsConnections(t *testing.T) {
+	var passed strings.Builder
+	var connected []int
+	output := &trustTunnelOutput{
+		port:      46890,
+		sink:      func(p []byte) { passed.Write(p) },
+		connected: func(port int) { connected = append(connected, port) },
+	}
+	lines := "13.12.2026 22:11:46.304 INFO  [24622280] VPNCORE raise_state: [0] VPN_SS_CONNECTING\n" +
+		"13.12.2026 22:11:48.260 INFO  [24622280] VPNCORE raise_state: [0] VPN_SS_CONNECTED\r\n" +
+		"13.12.2026 22:11:48.261 INFO  [24622280] TRUSTTUNNEL_CLIENT_APP operator(): Successfully connected to endpoint\n" +
+		"13.12.2026 22:21:50.100 INFO  [24622280] VPNCORE raise_state: [0] VPN_SS_WAITING_RECOVERY\n" +
+		"13.12.2026 22:21:51.100 INFO  [24622280] VPNCORE raise_state: [0] VPN_SS_RECOVERING\n" +
+		"13.12.2026 22:21:51.700 INFO  [24622280] VPNCORE raise_state: [0] VPN_SS_CONNECTED\n" +
+		"a line about the word VPN_SS_CONNECTED that is not the state\n" +
+		"13.12.2026 22:21:52.000 INFO  [24622280] VPNCORE raise_state: [0] VPN_SS_CONNECTED" // no line end yet
+	for start := 0; start < len(lines); start += 37 {
+		end := start + 37
+		if end > len(lines) {
+			end = len(lines)
+		}
+		n, err := output.Write([]byte(lines[start:end]))
+		if err != nil || n != end-start {
+			t.Fatalf("Write: %d, %v", n, err)
+		}
+	}
+	if passed.String() != lines {
+		t.Fatalf("the output was not passed on as it came")
+	}
+	if len(connected) != 2 || connected[0] != 46890 || connected[1] != 46890 {
+		t.Fatalf("connections reported: %v, want two on port 46890", connected)
+	}
+	_, _ = output.Write([]byte("\n"))
+	if len(connected) != 3 {
+		t.Fatalf("the line that ended later was not reported: %v", connected)
+	}
+}
+
+// A client line that never ends does not grow the buffer without a limit.
+func TestTrustTunnelOutputDropsAnEndlessLine(t *testing.T) {
+	output := &trustTunnelOutput{sink: func([]byte) {}, connected: func(int) {}}
+	chunk := []byte(strings.Repeat("x", 4096))
+	for i := 0; i < 64; i++ {
+		_, _ = output.Write(chunk)
+	}
+	if len(output.pending) > trustTunnelLineLimit {
+		t.Fatalf("pending grew to %d", len(output.pending))
+	}
+}
