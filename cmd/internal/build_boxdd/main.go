@@ -9,18 +9,22 @@ import (
 	"strings"
 
 	"github.com/sagernet/sing-box/cmd/internal/build_shared"
+	"github.com/sagernet/sing-box/common/badversion"
 	"github.com/sagernet/sing-box/log"
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
 var (
-	debugEnabled bool
-	outputPath   string
-	target       string
+	debugEnabled       bool
+	outputPath         string
+	target             string
+	applicationVersion string
 )
 
 func init() {
 	flag.BoolVar(&debugEnabled, "debug", false, "enable debug")
+	// VPN4TV: see experimental/boxdd/update_version.go.
+	flag.StringVar(&applicationVersion, "application-version", "", "version of the application the daemon is packed with")
 	flag.StringVar(&outputPath, "output", "", "output path")
 	flag.StringVar(&target, "target", runtime.GOOS+"/"+runtime.GOARCH, "target platform")
 }
@@ -63,13 +67,20 @@ func build() error {
 	if err != nil {
 		return err
 	}
+	linkerFlags := build_shared.LinkerFlags(version, debugEnabled)
+	if applicationVersion != "" {
+		if !badversion.IsValid(applicationVersion) {
+			return E.New("invalid application version: ", applicationVersion)
+		}
+		linkerFlags += " -X main.applicationVersion=" + applicationVersion
+	}
 	arguments := []string{
 		"build",
 		"-v",
 		"-trimpath",
 		"-buildvcs=false",
 		"-tags", strings.Join(tags, ","),
-		"-ldflags", build_shared.LinkerFlags(version, debugEnabled),
+		"-ldflags", linkerFlags,
 		"-o", absoluteOutputPath,
 	}
 	if operatingSystem == "windows" && architecture == "386" {
