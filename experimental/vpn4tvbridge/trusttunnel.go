@@ -491,20 +491,44 @@ func StopTrustTunnel() error {
 	return nil
 }
 
+// How long a client is given to end at an interrupt before it is killed.
+var trustTunnelStopWait = 3 * time.Second
+
+// stopTrustTunnelLocked ends every client and waits for them all, together.
+// They were ended one after another, each with its own three seconds, and on
+// Windows every one took them in full: Go cannot send a process an interrupt
+// there (os.Process.Signal knows only Kill), so the client heard nothing and
+// was killed when the wait ran out. A key with eight endpoints held a
+// disconnect, and every reload, for 24 s.
 func stopTrustTunnelLocked() {
+	var stopping sync.WaitGroup
 	for _, process := range trustTunnelProcesses {
-		if process.command.Process != nil {
-			_ = process.command.Process.Signal(os.Interrupt)
-			done := make(chan struct{})
-			go func() { _ = process.command.Wait(); close(done) }()
-			select {
-			case <-done:
-			case <-time.After(3 * time.Second):
-				_ = process.command.Process.Kill()
-				<-done
-			}
-		}
-		_ = os.Remove(process.configPath)
+		stopping.Add(1)
+		go func(process *trustTunnelProcess) {
+			defer stopping.Done()
+			stopTrustTunnelProcess(process)
+		}(process)
 	}
+	stopping.Wait()
 	trustTunnelProcesses = nil
+}
+
+// The client holds nothing of the system's: a listener on the loopback and
+// its connection to the endpoint. Where the interrupt cannot be sent it is
+// killed at once, which is how it has always ended there, the wait aside.
+func stopTrustTunnelProcess(process *trustTunnelProcess) {
+	if process.command.Process != nil {
+		done := make(chan struct{})
+		go func() { _ = process.command.Wait(); close(done) }()
+		if err := process.command.Process.Signal(os.Interrupt); err != nil {
+			_ = process.command.Process.Kill()
+		}
+		select {
+		case <-done:
+		case <-time.After(trustTunnelStopWait):
+			_ = process.command.Process.Kill()
+			<-done
+		}
+	}
+	_ = os.Remove(process.configPath)
 }
