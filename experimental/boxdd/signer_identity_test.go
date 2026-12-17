@@ -13,29 +13,9 @@ import (
 	"time"
 )
 
-func oid(t *testing.T, text string) asn1.ObjectIdentifier {
-	t.Helper()
-	var identifier asn1.ObjectIdentifier
-	var part int
-	started := false
-	for _, character := range text + "." {
-		if character == '.' {
-			if !started {
-				t.Fatalf("bad OID %q", text)
-			}
-			identifier = append(identifier, part)
-			part, started = 0, false
-			continue
-		}
-		part = part*10 + int(character-'0')
-		started = true
-	}
-	return identifier
-}
-
 // testCertificate makes a certificate of its own key each time, as each day's
-// certificate of a profile is.
-func testCertificate(t *testing.T, serial int64, usages ...string) *x509.Certificate {
+// certificate is.
+func testCertificate(t *testing.T, serial int64, subject pkix.Name) *x509.Certificate {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -43,13 +23,10 @@ func testCertificate(t *testing.T, serial int64, usages ...string) *x509.Certifi
 	}
 	template := &x509.Certificate{
 		SerialNumber: big.NewInt(serial),
-		Subject:      pkix.Name{CommonName: "VPN4TV LLC", Organization: []string{"VPN4TV LLC"}},
+		Subject:      subject,
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(72 * time.Hour),
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning},
-	}
-	for _, usage := range usages {
-		template.UnknownExtKeyUsage = append(template.UnknownExtKeyUsage, oid(t, usage))
 	}
 	encoded, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
 	if err != nil {
@@ -62,58 +39,86 @@ func testCertificate(t *testing.T, serial int64, usages ...string) *x509.Certifi
 	return certificate
 }
 
+func company() pkix.Name {
+	return pkix.Name{
+		Country:      []string{"US"},
+		Province:     []string{"New Mexico"},
+		Locality:     []string{"Albuquerque"},
+		Organization: []string{"VPN4TV LLC"},
+		CommonName:   "VPN4TV LLC",
+	}
+}
+
 func TestSignerIdentity(t *testing.T) {
-	const (
-		ours   = "1.3.6.1.4.1.311.97.990309390.766961637.194916062.941502583"
-		theirs = "1.3.6.1.4.1.311.97.111111111.222222222.333333333.444444444"
-	)
-	monday := testCertificate(t, 1, artifactSigningPublicTrust, ours)
-	tuesday := testCertificate(t, 2, ours, artifactSigningPublicTrust)
+	monday := testCertificate(t, 1, company())
+	tuesday := testCertificate(t, 2, company())
 	if bytes.Equal(monday.Raw, tuesday.Raw) {
 		t.Fatal("the two test certificates are one")
 	}
 
-	// Two days' certificates of one profile are one publisher.
+	// Two days' certificates in one name are one publisher.
 	if !bytes.Equal(signerIdentity(monday, true), signerIdentity(tuesday, true)) {
-		t.Error("two certificates of one profile are two publishers")
+		t.Error("two certificates in one name are two publishers")
 	}
-	if string(signerIdentity(monday, true)) != artifactSigningIdentity+ours {
-		t.Errorf("identity %q", signerIdentity(monday, true))
-	}
-
-	// Another profile is another publisher.
-	stranger := testCertificate(t, 3, artifactSigningPublicTrust, theirs)
-	if bytes.Equal(signerIdentity(monday, true), signerIdentity(stranger, true)) {
-		t.Error("two profiles are one publisher")
+	const want = publisherIdentity + "CN=VPN4TV LLC,O=VPN4TV LLC,L=Albuquerque,ST=New Mexico,C=US"
+	if string(signerIdentity(monday, true)) != want {
+		t.Errorf("identity %q, want %q", signerIdentity(monday, true), want)
 	}
 
-	// The same OIDs under a chain Windows does not trust (a self-signed
-	// certificate anyone can make) are worth nothing: the certificate is
+	// The same name written in another order and in other string types is
+	// the same publisher.
+	reordered := company()
+	reordered.ExtraNames = []pkix.AttributeTypeAndValue{
+		{Type: asn1.ObjectIdentifier{2, 5, 4, 3}, Value: "VPN4TV LLC"},
+		{Type: asn1.ObjectIdentifier{2, 5, 4, 10}, Value: asn1.RawValue{Tag: asn1.TagUTF8String, Bytes: []byte("VPN4TV LLC")}},
+		{Type: asn1.ObjectIdentifier{2, 5, 4, 6}, Value: "US"},
+		{Type: asn1.ObjectIdentifier{2, 5, 4, 8}, Value: "New Mexico"},
+		{Type: asn1.ObjectIdentifier{2, 5, 4, 7}, Value: "Albuquerque"},
+	}
+	reordered.CommonName, reordered.Organization, reordered.Country, reordered.Province, reordered.Locality = "", nil, nil, nil, nil
+	otherEncoding := testCertificate(t, 3, reordered)
+	if bytes.Equal(otherEncoding.RawSubject, monday.RawSubject) {
+		t.Fatal("the reordered subject is encoded as the first one")
+	}
+	if !bytes.Equal(signerIdentity(otherEncoding, true), signerIdentity(monday, true)) {
+		t.Errorf("the same name in another order is %q", signerIdentity(otherEncoding, true))
+	}
+
+	// Another name is another publisher, down to one attribute.
+	for name, change := range map[string]func(*pkix.Name){
+		"organization": func(subject *pkix.Name) { subject.Organization = []string{"VPN4TV Inc"} },
+		"common name":  func(subject *pkix.Name) { subject.CommonName = "VPN4TV" },
+		"place":        func(subject *pkix.Name) { subject.Locality = []string{"Santa Fe"} },
+		"country":      func(subject *pkix.Name) { subject.Country = []string{"AR"} },
+	} {
+		subject := company()
+		change(&subject)
+		stranger := testCertificate(t, 4, subject)
+		if bytes.Equal(signerIdentity(monday, true), signerIdentity(stranger, true)) {
+			t.Errorf("another %s is the same publisher", name)
+		}
+	}
+
+	// The company's name under a chain Windows does not trust (a self-signed
+	// certificate anyone can make) is worth nothing: the certificate is
 	// itself, and is not our publisher.
-	forged := testCertificate(t, 4, artifactSigningPublicTrust, ours)
+	forged := testCertificate(t, 5, company())
 	if !bytes.Equal(signerIdentity(forged, false), forged.Raw) {
 		t.Error("an untrusted certificate is known by something else than itself")
 	}
 	if bytes.Equal(signerIdentity(forged, false), signerIdentity(monday, true)) {
-		t.Error("a self-signed certificate with our OIDs is our publisher")
+		t.Error("a self-signed certificate in our name is our publisher")
 	}
 
-	// Without the marker, or with nothing but the marker, or with a private
-	// trust profile, it is a certificate like any other: known by itself.
-	for name, certificate := range map[string]*x509.Certificate{
-		"no marker":     testCertificate(t, 5, ours),
-		"marker only":   testCertificate(t, 6, artifactSigningPublicTrust),
-		"private trust": testCertificate(t, 7, artifactSigningPublicTrust, "1.3.6.1.4.1.311.97.1.3.1.29433.35007.34545.16815.37291.11644.53265.56135"),
-		"plain":         testCertificate(t, 8),
-	} {
-		if !bytes.Equal(signerIdentity(certificate, true), certificate.Raw) {
-			t.Errorf("%s: known by %q", name, signerIdentity(certificate, true))
-		}
+	// A trusted certificate without a name is known by itself too.
+	nameless := testCertificate(t, 6, pkix.Name{})
+	if !bytes.Equal(signerIdentity(nameless, true), nameless.Raw) {
+		t.Errorf("a nameless certificate is known by %q", signerIdentity(nameless, true))
 	}
 
 	// The self-signed certificate of the releases so far stays one publisher
 	// with itself, and the identity is a copy, not the certificate's own bytes.
-	selfSigned := testCertificate(t, 9)
+	selfSigned := testCertificate(t, 7, pkix.Name{CommonName: "VPN4TV", Organization: []string{"VPN4TV"}})
 	identity := signerIdentity(selfSigned, false)
 	if !bytes.Equal(identity, selfSigned.Raw) {
 		t.Error("a self-signed certificate is not known by itself")

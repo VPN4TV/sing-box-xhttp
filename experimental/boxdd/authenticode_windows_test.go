@@ -41,7 +41,7 @@ func TestAuthenticodeSignerOfFiles(t *testing.T) {
 			t.Fatalf("%s: %v", path, err)
 		}
 		shown := string(identity)
-		if !strings.HasPrefix(shown, artifactSigningIdentity) {
+		if !strings.HasPrefix(shown, publisherIdentity) {
 			sum := sha256.Sum256(identity)
 			shown = "certificate sha256 " + hex.EncodeToString(sum[:8])
 		}
