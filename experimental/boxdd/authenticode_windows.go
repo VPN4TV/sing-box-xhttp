@@ -76,7 +76,8 @@ func authenticodeSigner(path string, file windows.Handle) ([]byte, error) {
 			return nil, err
 		}
 	}
-	return signer, nil
+	// VPN4TV: not the certificate itself any more, see signer_identity.go.
+	return signerIdentity(certificate, trustError == nil), nil
 }
 
 func verifiedSignerCertificate(stateData windows.Handle) ([]byte, error) {
