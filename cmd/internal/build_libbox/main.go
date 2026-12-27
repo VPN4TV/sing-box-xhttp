@@ -22,6 +22,7 @@ var (
 	debugEnabled bool
 	target       string
 	platform     string
+	legacy       bool
 	// withTailscale bool
 )
 
@@ -29,6 +30,7 @@ func init() {
 	flag.BoolVar(&debugEnabled, "debug", false, "enable debug")
 	flag.StringVar(&target, "target", "android", "target platform")
 	flag.StringVar(&platform, "platform", "", "specify platform")
+	flag.BoolVar(&legacy, "legacy", false, "build libbox-legacy.aar for Android as well (VPN4TV does not ship it)")
 	// flag.BoolVar(&withTailscale, "with-tailscale", false, "build tailscale for iOS and tvOS")
 }
 
@@ -180,6 +182,22 @@ func buildAndroid() {
 	build_shared.FindSDK()
 	checkJavaVersion()
 
+	cacheDirectory, err := os.UserCacheDir()
+	if err != nil {
+		log.Fatal(err)
+	}
+	goRoot, err := goForAndroid(filepath.Join(cacheDirectory, "vpn4tv-go"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	useGo(goRoot)
+	// Every Android build since 5.0.320 is without the Green Tea collector of Go 1.26 (crashes in its marking on 32-bit
+	// TVs, April 2026). It used to depend on the caller's environment.
+	if os.Getenv("GOEXPERIMENT") == "" {
+		os.Setenv("GOEXPERIMENT", "nogreenteagc")
+	}
+	log.Info("building with ", goRoot, ", GOEXPERIMENT=", os.Getenv("GOEXPERIMENT"))
+
 	bindTarget := getAndroidBindTarget()
 
 	// Build main variant. VPN4TV: API 23, not upstream's 24 — the app runs on
@@ -227,6 +245,9 @@ func buildAndroid() {
 		log.Info("packed the 32-bit libbox.so (without olcrtc) into libbox.aar")
 	}
 
+	if !legacy {
+		return
+	}
 	// Build legacy variant (SDK 21, no naive outbound)
 	legacyTags := filterTags(sharedTags, "with_naive_outbound")
 	// legacyTags = append(legacyTags, memcTags...)
