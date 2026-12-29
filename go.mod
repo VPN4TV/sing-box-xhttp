@@ -66,7 +66,7 @@ require (
 	github.com/stretchr/testify v1.11.1
 	github.com/tailscale/go-winio v0.0.0-20231025203758-c4f33415bf55
 	github.com/vishvananda/netns v0.0.5
-	github.com/xtls/xray-core v1.260327.0
+	github.com/xtls/xray-core v1.260327.1-vpn4tv.1
 	go.uber.org/zap v1.28.0
 	go4.org/netipx v0.0.0-20231129151722-fdeea329fbba
 	golang.org/x/crypto v0.53.0
@@ -297,3 +297,5 @@ require (
 replace golang.getoutline.org/sdk/x => golang.getoutline.org/sdk/x v0.1.0
 
 replace github.com/metacubex/utls => ./third_party/utls
+
+replace github.com/xtls/xray-core => ./third_party/xray-core
