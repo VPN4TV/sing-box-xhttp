@@ -84,6 +84,8 @@ func (g *URLTestGroup) forgetDataChecks() {
 	g.dataAccess.Lock()
 	g.dataFailed = nil
 	g.dataPassed = nil
+	g.youtubeAnswers = nil
+	g.youtubeRestsTill = time.Time{}
 	g.dataAccess.Unlock()
 }
 
@@ -135,6 +137,9 @@ func (g *URLTestGroup) pickChecked() {
 			// No server has answered the delay probe: nothing to check.
 			break
 		}
+		if !g.settleYouTube(candidate) {
+			continue
+		}
 		tag := RealTag(candidate)
 		passedAt, passedBefore := g.dataPassedAt(tag)
 		if passedBefore && time.Since(passedAt) < g.interval/2 {
@@ -174,15 +179,12 @@ func (g *URLTestGroup) pickChecked() {
 		}
 		g.dataAccess.Unlock()
 	}
+	before := g.loadSelectedTCP()
 	g.performUpdateCheck()
-	if len(failed) > 0 {
-		// Those who show the group heard of the lost delay while the group was still on the
-		// failed server; one more notice now that it has moved, or the group stands without a
-		// delay of its own until the next round (seen in the desktop client, 2026-12-14).
-		if current := g.loadSelectedTCP(); current != nil {
-			if history := g.history.LoadURLTestHistory(RealTag(current)); history != nil {
-				g.history.StoreURLTestHistory(RealTag(current), history)
-			}
-		}
+	if len(failed) > 0 || g.loadSelectedTCP() != before {
+		// Those who show the group heard of the last delay while the group was still on another server: the checks take
+		// seconds since. One more notice now that it has moved, or the screen names the old server until the next round
+		// (seen in the desktop client 2026-12-14 and on a TV 2026-12-30).
+		g.history.NotifyUpdated()
 	}
 }
