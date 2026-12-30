@@ -153,6 +153,57 @@ func TestUDPForAServerWithoutUDPIsRefusedAtTheFirstLook(t *testing.T) {
 	}
 }
 
+// fakeAuto carries UDP through a member that can, whatever server it has picked for TCP, as URLTest does.
+type fakeAuto struct {
+	fakeOutbound
+	now string
+}
+
+func (a *fakeAuto) Now() string   { return a.now }
+func (a *fakeAuto) All() []string { return nil }
+
+func TestQUICIsRefusedWhileAutoIsOnAServerWithoutUDP(t *testing.T) {
+	r, selector, got := newRefusalRouter()
+	auto := &fakeAuto{fakeOutbound: fakeOutbound{tag: "auto", network: []string{N.NetworkTCP, N.NetworkUDP}}, now: "AL11N"}
+	r.outbound.(*fakeManager).outbounds["auto"] = auto
+	verdict := func(port uint16, outboundTag string) adapter.PreMatchAction {
+		metadata := flow(N.NetworkUDP)
+		metadata.Destination.Port = port
+		return r.preMatchFlow(context.Background(), metadata, metadata.Destination, nil, outboundTag).Action
+	}
+
+	if v := verdict(443, ""); v != adapter.PreMatchReject {
+		t.Fatalf("QUIC while auto is on naive: %v, want a rejection", v)
+	}
+	if v := verdict(443, "auto"); v != adapter.PreMatchReject {
+		t.Fatalf("QUIC routed to auto itself: %v, want a rejection", v)
+	}
+	if got.count() != 1 || !strings.Contains(got.lines[0], "AL11N") {
+		t.Fatalf("want one warning that names the picked server: %q", got.lines)
+	}
+	// A call has no way over TCP: it goes through the member that carries UDP, as before.
+	if v := verdict(3478, ""); v != adapter.PreMatchContinue {
+		t.Fatalf("a call while auto is on naive: %v, want it to go on", v)
+	}
+	if v := verdict(443, "direct"); v != adapter.PreMatchContinue {
+		t.Fatalf("QUIC routed direct: %v, want it to go on", v)
+	}
+	auto.now = "AL11"
+	if v := verdict(443, ""); v != adapter.PreMatchContinue {
+		t.Fatalf("QUIC while auto is on a server with UDP: %v, want it to go on", v)
+	}
+	selector.now = "AL11"
+	if v := verdict(443, ""); v != adapter.PreMatchContinue {
+		t.Fatalf("QUIC with a server with UDP chosen by hand: %v, want it to go on", v)
+	}
+	// Before the group has picked anybody nothing is known: as before.
+	selector.now = "auto"
+	auto.now = ""
+	if v := verdict(443, ""); v != adapter.PreMatchContinue {
+		t.Fatalf("QUIC while auto has picked nobody: %v, want it to go on", v)
+	}
+}
+
 func TestTheRouterRejectsSuchUDPWithOneWarningPerServer(t *testing.T) {
 	r, selector, got := newRefusalRouter()
 	naive := r.outbound.Default()

@@ -251,7 +251,7 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 				N.ReleaseMultiPacketBuffer(packetBuffers)
 				return E.New("outbound not found: ", action.Outbound)
 			}
-			if !common.Contains(selectedOutbound.Network(), N.NetworkUDP) {
+			if !common.Contains(selectedOutbound.Network(), N.NetworkUDP) || r.quicWouldLeaveElsewhere(selectedOutbound, &metadata) {
 				N.ReleaseMultiPacketBuffer(packetBuffers)
 				return r.refuseUDP(selectedOutbound)
 			}
@@ -265,7 +265,7 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 				N.ReleaseMultiPacketBuffer(packetBuffers)
 				return E.New("outbound not found: ", action.Outbound)
 			}
-			if !common.Contains(selectedOutbound.Network(), N.NetworkUDP) {
+			if !common.Contains(selectedOutbound.Network(), N.NetworkUDP) || r.quicWouldLeaveElsewhere(selectedOutbound, &metadata) {
 				N.ReleaseMultiPacketBuffer(packetBuffers)
 				return r.refuseUDP(selectedOutbound)
 			}
@@ -281,7 +281,7 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 	}
 	if selectedRule == nil || selectReturn {
 		defaultOutbound := r.outbound.Default()
-		if !common.Contains(defaultOutbound.Network(), N.NetworkUDP) {
+		if !common.Contains(defaultOutbound.Network(), N.NetworkUDP) || r.quicWouldLeaveElsewhere(defaultOutbound, &metadata) {
 			N.ReleaseMultiPacketBuffer(packetBuffers)
 			return r.refuseUDP(defaultOutbound)
 		}
@@ -444,8 +444,10 @@ func (r *Router) preMatchFlow(ctx context.Context, metadata *adapter.InboundCont
 	// VPN4TV: UDP for a chosen server that carries TCP only is refused here,
 	// with a reply the app sees at once (see refuseUDP). The outbound's own
 	// Network() decides, as in the router: "select" answers for the server it
-	// has chosen, "auto" carries UDP through a member that can.
-	if metadata.Network == N.NetworkUDP && !common.Contains(outbound.Network(), N.NetworkUDP) {
+	// has chosen, "auto" carries UDP through a member that can. Not QUIC: that
+	// member is another server than the one TCP goes through.
+	if metadata.Network == N.NetworkUDP &&
+		(!common.Contains(outbound.Network(), N.NetworkUDP) || r.quicWouldLeaveElsewhere(outbound, metadata)) {
 		_ = r.refuseUDP(outbound)
 		return adapter.PreMatchResult{Action: adapter.PreMatchReject}
 	}
