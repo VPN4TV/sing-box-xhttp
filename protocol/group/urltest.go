@@ -85,6 +85,7 @@ func (s *URLTest) Start() error {
 	}
 	if !s.disableDataCheck {
 		group.EnableDataCheck()
+		group.EnableYouTubeCheck()
 	}
 	s.group = group
 	return nil
@@ -234,6 +235,11 @@ type URLTestGroup struct {
 	dataAccess  sync.Mutex
 	dataFailed  map[string]dataFailure
 	dataPassed  map[string]time.Time
+	// VPN4TV: servers that do not open YouTube come last (urltest_youtube.go); off while youtubeTest is nil. Under dataAccess.
+	youtubeTest      func(ctx context.Context, detour N.Dialer) error
+	youtubeAnswers   map[string]youtubeAnswer
+	youtubeRestsTill time.Time
+	youtubeHoldFor   time.Duration
 }
 
 func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManager, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, tolerance uint16, idleTimeout time.Duration, interruptExternalConnections bool) (*URLTestGroup, error) {
@@ -268,6 +274,11 @@ func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManage
 		interruptGroup:               interrupt.NewGroup(),
 		interruptExternalConnections: interruptExternalConnections,
 	}, nil
+}
+
+// VPN4TV: how many servers are asked at once. The branch of the mobile clients has less on iOS.
+func urlTestConcurrency() int {
+	return 10
 }
 
 func (g *URLTestGroup) PostStart() {
@@ -311,12 +322,15 @@ func (g *URLTestGroup) Close() error {
 func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
 	var minDelay uint16
 	var minOutbound adapter.Outbound
+	// VPN4TV: a server that does not open YouTube comes after every other, whatever the delays (urltest_youtube.go).
+	var minLast bool
 	switch network {
 	case N.NetworkTCP:
 		if cur := g.loadSelectedTCP(); cur != nil && !g.dataLeftOut(RealTag(cur)) {
 			if history := g.history.LoadURLTestHistory(RealTag(cur)); history != nil {
 				minOutbound = cur
 				minDelay = history.Delay
+				minLast = g.withoutYouTube(RealTag(cur))
 			}
 		}
 	case N.NetworkUDP:
@@ -324,6 +338,7 @@ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
 			if history := g.history.LoadURLTestHistory(RealTag(cur)); history != nil {
 				minOutbound = cur
 				minDelay = history.Delay
+				minLast = g.withoutYouTube(RealTag(cur))
 			}
 		}
 	}
@@ -338,9 +353,11 @@ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
 		if history == nil {
 			continue
 		}
-		if minDelay == 0 || minDelay > history.Delay+g.tolerance {
+		last := g.withoutYouTube(RealTag(detour))
+		if minDelay == 0 || minLast && !last || minLast == last && minDelay > history.Delay+g.tolerance {
 			minDelay = history.Delay
 			minOutbound = detour
+			minLast = last
 		}
 	}
 	if minOutbound == nil {
@@ -395,7 +412,7 @@ func (g *URLTestGroup) urlTest(ctx context.Context, force bool) (map[string]uint
 		return result, nil
 	}
 	defer g.checking.Store(false)
-	b, _ := batch.New(ctx, batch.WithConcurrencyNum[any](10))
+	b, _ := batch.New(ctx, batch.WithConcurrencyNum[any](urlTestConcurrency()))
 	checked := make(map[string]bool)
 	var resultAccess sync.Mutex
 	for _, detour := range g.outbounds {
