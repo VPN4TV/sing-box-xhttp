@@ -298,6 +298,12 @@ type naiveDialer struct {
 	*cronet.NaiveClient
 }
 
+// VPN4TV: UDP over TCP is asked for as a connection to a name the server knows (uot.MagicAddress), and the name comes with no port.
+// A naive server passes the CONNECT on: Caddy's forwardproxy refuses port 0 itself, and with an upstream by SOCKS5 its client
+// (golang.org/x/net) does. The other end looks at the name alone, so the port is an ordinary one.
 func (d *naiveDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	if destination.IsDomain() && destination.Port == 0 {
+		destination.Port = 443
+	}
 	return d.NaiveClient.DialEarly(ctx, destination)
 }
