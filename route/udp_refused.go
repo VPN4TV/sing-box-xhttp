@@ -6,7 +6,9 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	R "github.com/sagernet/sing-box/route/rule"
+	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
+	N "github.com/sagernet/sing/common/network"
 )
 
 // VPN4TV: UDP for a chosen server that carries TCP only — naive without UDP over
@@ -45,6 +47,25 @@ func (r *Router) refuseUDP(outbound adapter.Outbound) error {
 		r.logger.Warn("UDP refused: the chosen server ", tag, " carries TCP only, apps go over TCP")
 	}
 	return &R.RejectedError{Cause: E.New("UDP is not supported by outbound: ", outbound.Tag())}
+}
+
+// quicWouldLeaveElsewhere: QUIC for a group that carries UDP ("auto") while the
+// server it has picked carries TCP only. The group would send it through another
+// server, so it is refused as for a server chosen by hand: apps go over TCP, and
+// everything of theirs comes to a site from one address. YouTube refuses a video
+// stream to any other address than the one that asked for it (see serverForUDP
+// in protocol/group/urltest.go). The port decides, not the protocol: QUIC's first
+// packets may still be unread here, and whatever else uses UDP 443 has a way over
+// TCP too. Other UDP (calls, games) has none and goes through the group.
+func (r *Router) quicWouldLeaveElsewhere(outbound adapter.Outbound, metadata *adapter.InboundContext) bool {
+	if metadata.Destination.Port != 443 {
+		return false
+	}
+	if _, isGroup := outbound.(adapter.OutboundGroup); !isGroup {
+		return false
+	}
+	picked, loaded := r.outbound.Outbound(r.chosenServer(outbound))
+	return loaded && !common.Contains(picked.Network(), N.NetworkUDP)
 }
 
 // chosenServer is the server a group ends at ("select" → "AL11N"), for the

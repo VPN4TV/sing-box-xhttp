@@ -149,7 +149,7 @@ func (s *URLTest) DialContext(ctx context.Context, network string, destination M
 	case N.NetworkTCP:
 		outbound = s.group.loadSelectedTCP()
 	case N.NetworkUDP:
-		outbound = s.group.loadSelectedUDP()
+		outbound = s.group.serverForUDP()
 	default:
 		return nil, E.Extend(N.ErrUnknownNetwork, network)
 	}
@@ -170,7 +170,7 @@ func (s *URLTest) DialContext(ctx context.Context, network string, destination M
 
 func (s *URLTest) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	s.group.Touch()
-	outbound := s.group.loadSelectedUDP()
+	outbound := s.group.serverForUDP()
 	if outbound == nil {
 		outbound, _ = s.group.Select(N.NetworkUDP)
 	}
@@ -521,6 +521,20 @@ func (g *URLTestGroup) loadSelectedUDP() adapter.Outbound {
 		return r.value
 	}
 	return nil
+}
+
+// VPN4TV: the server UDP goes through: the one picked for TCP whenever it carries UDP. The group keeps a choice of its
+// own for UDP, the best of the servers that carry it, and the two parted: with naive picked (TCP only) always, and within
+// the tolerance with any other. So an app's QUIC left the tunnel at one address and its TCP at another, while the screen
+// named the one server. YouTube ties the address of a video stream to the visitor who asked for it: got through one
+// server it answers 200 there and 403 through any other, the same machine's IPv4 instead of IPv6 included (2026-12-30).
+// Its apps ask over one and fetch over the other. The own choice for UDP is what is left when the picked server carries
+// TCP only: calls and games go through it, and QUIC is refused by the router (route/udp_refused.go).
+func (g *URLTestGroup) serverForUDP() adapter.Outbound {
+	if picked := g.loadSelectedTCP(); picked != nil && common.Contains(picked.Network(), N.NetworkUDP) {
+		return picked
+	}
+	return g.loadSelectedUDP()
 }
 
 func (g *URLTestGroup) storeSelectedTCP(o adapter.Outbound) {

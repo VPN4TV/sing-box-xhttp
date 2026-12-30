@@ -26,6 +26,7 @@ type probeOutbound struct {
 	tag        string
 	delay      atomic.Int64
 	startAfter time.Duration
+	tcpOnly    bool // naive
 }
 
 type handshakeConn struct{ net.Conn }
@@ -38,9 +39,14 @@ func newProbeOutbound(tag string, delay time.Duration) *probeOutbound {
 	return o
 }
 
-func (o *probeOutbound) Type() string           { return "probe" }
-func (o *probeOutbound) Tag() string            { return o.tag }
-func (o *probeOutbound) Network() []string      { return []string{N.NetworkTCP, N.NetworkUDP} }
+func (o *probeOutbound) Type() string { return "probe" }
+func (o *probeOutbound) Tag() string  { return o.tag }
+func (o *probeOutbound) Network() []string {
+	if o.tcpOnly {
+		return []string{N.NetworkTCP}
+	}
+	return []string{N.NetworkTCP, N.NetworkUDP}
+}
 func (o *probeOutbound) Dependencies() []string { return nil }
 
 func (o *probeOutbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
