@@ -17,7 +17,12 @@ const (
 	flowsPerConnection = 200
 	// connectionsPerKind: beyond them UDP is refused, and TCP goes where it is least crowded.
 	connectionsPerKind = 4
-	openingTimeout     = 10 * time.Second
+	// openingPatience: a connection that takes longer may be stuck for good, as when the first packets of its TLS are swallowed on
+	// the way, while the next one goes through. So one more flow tries, and another after as long again.
+	openingPatience = time.Second
+	// failuresInARow: after so many tries that ended with an error the others give up too.
+	failuresInARow = 3
+	openingTimeout = 10 * time.Second
 )
 
 // VPN4TV: the connections a naive client has to its server, of one kind: TCP, QUIC, or the rest of UDP. Each kind is apart from
@@ -32,80 +37,90 @@ type connectionPool struct {
 	access      sync.Mutex
 	connections [connectionsPerKind]poolConnection
 	turnsAway   bool
+	patience    time.Duration
 }
 
 type poolConnection struct {
 	name    string
 	flows   int
-	open    bool     // a flow of it has had its connection, and some flow has been there since
-	opening *opening // the flow that opens it is on its way
-}
-
-type opening struct {
-	done chan struct{}
-	err  error
+	open    bool          // a flow of it has had its connection, and some flow has been there since
+	openers int           // flows on their way to open it
+	tried   time.Time     // when the last of them set off
+	news    chan struct{} // closed when one of them is through or has failed
+	failed  int           // how many have failed so far
+	err     error         // what the last of these got
 }
 
 // newTCPPool: the first connection is the one a naive client without pools uses. TCP is never turned away.
 func newTCPPool() *connectionPool {
-	p := &connectionPool{}
-	for i := 1; i < len(p.connections); i++ {
-		p.connections[i].name = "tcp-" + strconv.Itoa(i)
-	}
+	p := newConnectionPool("tcp")
+	p.connections[0].name = ""
 	return p
 }
 
 func newUDPPool(kind string) *connectionPool {
-	p := &connectionPool{turnsAway: true}
+	p := newConnectionPool(kind)
+	p.turnsAway = true
+	return p
+}
+
+func newConnectionPool(kind string) *connectionPool {
+	p := &connectionPool{patience: openingPatience}
 	for i := range p.connections {
 		p.connections[i].name = kind + "-" + strconv.Itoa(i)
+		p.connections[i].news = make(chan struct{})
 	}
 	return p
 }
 
-// enter finds the connection for one more flow. When it returns an opening the flow is the one that opens the connection, and
-// has to tell opened how that went.
-func (p *connectionPool) enter(ctx context.Context) (*poolConnection, *opening, error) {
-	for {
-		p.access.Lock()
-		connection := p.roomLocked()
-		if connection == nil {
-			p.access.Unlock()
-			return nil, nil, E.New("too many UDP flows at once: ", connectionsPerKind*flowsPerConnection)
+// enter finds the connection for one more flow. When it says that the flow is one that opens the connection, opened has to be told
+// how that went.
+func (p *connectionPool) enter(ctx context.Context) (connection *poolConnection, opens bool, err error) {
+	p.access.Lock()
+	defer p.access.Unlock()
+	connection = p.roomLocked()
+	if connection == nil {
+		return nil, false, E.New("too many UDP flows at once: ", connectionsPerKind*flowsPerConnection)
+	}
+	connection.flows++
+	failed := connection.failed
+	for deadline := time.Now().Add(openingTimeout); !connection.open; {
+		patience := p.patience - time.Since(connection.tried)
+		if connection.openers == 0 || patience <= 0 {
+			connection.openers++
+			connection.tried = time.Now()
+			return connection, true, nil
 		}
-		connection.flows++
-		if connection.open {
-			p.access.Unlock()
-			return connection, nil, nil
-		}
-		others := connection.opening
-		if others == nil {
-			mine := &opening{done: make(chan struct{})}
-			connection.opening = mine
-			p.access.Unlock()
-			return connection, mine, nil
-		}
+		news := connection.news
 		p.access.Unlock()
-		select {
-		case <-others.done:
-			if others.err == nil {
-				return connection, nil, nil
+		err = waitFor(ctx, news, min(patience, time.Until(deadline)))
+		p.access.Lock()
+		if err == nil && !connection.open {
+			if connection.failed-failed >= failuresInARow {
+				err = connection.err
+			} else if time.Now().After(deadline) {
+				err = E.New("no connection to the server after ", openingTimeout)
 			}
-			p.leave(connection, false)
-			if !others.givenUp() {
-				return nil, nil, others.err
-			}
-		case <-ctx.Done():
-			p.leave(connection, false)
-			return nil, nil, ctx.Err()
+		}
+		if err != nil {
+			connection.leave(false)
+			return nil, false, err
 		}
 	}
+	return connection, false, nil
 }
 
-// givenUp: the app closed the flow that was opening the connection. That says nothing of the server, so one of those who wait
-// opens it instead.
-func (o *opening) givenUp() bool {
-	return errors.Is(o.err, net.ErrClosed) || errors.Is(o.err, context.Canceled)
+func waitFor(ctx context.Context, news <-chan struct{}, atMost time.Duration) error {
+	timer := time.NewTimer(atMost)
+	defer timer.Stop()
+	select {
+	case <-news:
+		return nil
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (p *connectionPool) roomLocked() *poolConnection {
@@ -125,22 +140,34 @@ func (p *connectionPool) roomLocked() *poolConnection {
 	return least
 }
 
-func (p *connectionPool) opened(connection *poolConnection, mine *opening, err error) {
+// opened is called once by each flow that opens a connection. When it has failed another one tries. That an app has closed the flow
+// before there was a connection says nothing of the server and does not count.
+func (p *connectionPool) opened(connection *poolConnection, err error) {
 	p.access.Lock()
-	mine.err = err
-	connection.opening = nil
-	connection.open = err == nil && connection.flows > 0
-	p.access.Unlock()
-	close(mine.done)
+	defer p.access.Unlock()
+	connection.openers--
+	if err == nil {
+		connection.open = connection.flows > 0
+	} else if !errors.Is(err, net.ErrClosed) && !errors.Is(err, context.Canceled) {
+		connection.failed++
+		connection.err = err
+	}
+	close(connection.news)
+	connection.news = make(chan struct{})
 }
 
-// leave gives a flow's room back. A connection nobody uses may be closed by the server, and one in which a flow broke off may be
-// gone: the next flow opens it anew. When it is still there that costs nothing, the flow has it at once.
+// leave gives a flow's room back.
 func (p *connectionPool) leave(connection *poolConnection, broken bool) {
 	p.access.Lock()
-	connection.flows--
-	if broken || connection.flows == 0 {
-		connection.open = false
+	defer p.access.Unlock()
+	connection.leave(broken)
+}
+
+// leave: a connection nobody uses may be closed by the server, and one in which a flow broke off may be gone: the next flow opens it
+// anew. When it is still there that costs nothing, the flow has it at once.
+func (c *poolConnection) leave(broken bool) {
+	c.flows--
+	if broken || c.flows == 0 {
+		c.open = false
 	}
-	p.access.Unlock()
 }

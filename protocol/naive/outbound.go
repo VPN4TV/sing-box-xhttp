@@ -319,24 +319,24 @@ type naiveDialer struct {
 }
 
 func (d *naiveDialer) dial(ctx context.Context, destination M.Socksaddr) (*pooledConn, error) {
-	connection, mine, err := d.pool.enter(ctx)
+	connection, opens, err := d.pool.enter(ctx)
 	if err != nil {
 		return nil, err
 	}
 	conn, err := d.client.DialEarlyIn(ctx, destination, connection.name)
 	if err != nil {
-		if mine != nil {
-			d.pool.opened(connection, mine, err)
+		if opens {
+			d.pool.opened(connection, err)
 		}
 		d.pool.leave(connection, true)
 		return nil, err
 	}
-	if mine != nil {
+	if opens {
 		// Its own data goes at once; the others wait to hear that the connection is there.
 		go func() {
 			waiting, cancel := context.WithTimeout(d.ctx, openingTimeout)
 			defer cancel()
-			d.pool.opened(connection, mine, conn.WaitConnected(waiting))
+			d.pool.opened(connection, conn.WaitConnected(waiting))
 		}()
 	}
 	return &pooledConn{NaiveConn: conn, leave: func(broken bool) { d.pool.leave(connection, broken) }}, nil
