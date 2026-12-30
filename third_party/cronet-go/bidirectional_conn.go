@@ -2,11 +2,11 @@ package cronet
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"os"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing/common/logger"
@@ -17,7 +17,7 @@ type BidirectionalConn struct {
 	ctx              context.Context
 	stream           BidirectionalStream
 	logger           logger.ContextLogger
-	cancelled        atomic.Bool
+	cancelled        bool
 	readWaitHeaders  bool
 	writeWaitHeaders bool
 	access           sync.Mutex
@@ -96,30 +96,31 @@ func (c *BidirectionalConn) Start(method string, url string, headers map[string]
 	return nil
 }
 
-func (c *BidirectionalConn) markTerminatedLocked(err error) (onTerminate func(), marked bool) {
+func (c *BidirectionalConn) cancelLocked() {
+	if c.cancelled {
+		return
+	}
+	c.cancelled = true
+	c.stream.Cancel()
+}
+
+func (c *BidirectionalConn) terminate(err error) {
+	var onTerminate func()
+	c.access.Lock()
 	c.readDoneOnce.Do(func() { close(c.readDone) })
 	c.writeDoneOnce.Do(func() { close(c.writeDone) })
-	c.cancelled.Store(true)
+	c.cancelled = true
 	c.doneOnce.Do(func() {
 		c.err = err
 		close(c.done)
 		onTerminate = c.onTerminate
-		marked = true
+		c.stream.Destroy()
+		cleanupBidirectionalStream(c.stream.ptr)
 	})
-	return
-}
-
-func (c *BidirectionalConn) terminate(err error) {
-	c.access.Lock()
-	onTerminate, marked := c.markTerminatedLocked(err)
 	c.access.Unlock()
 
 	if onTerminate != nil {
 		onTerminate()
-	}
-	if marked {
-		c.stream.Destroy()
-		cleanupBidirectionalStream(c.stream.ptr)
 	}
 }
 
@@ -158,9 +159,9 @@ func (c *BidirectionalConn) Read(p []byte) (n int, err error) {
 	case bytesRead := <-c.read:
 		return bytesRead, nil
 	case <-c.readDeadline.Wait():
-		if c.cancelled.CompareAndSwap(false, true) {
-			c.stream.Cancel()
-		}
+		c.access.Lock()
+		c.cancelLocked()
+		c.access.Unlock()
 		for {
 			select {
 			case <-c.read:
@@ -212,9 +213,9 @@ func (c *BidirectionalConn) Write(p []byte) (n int, err error) {
 	case <-c.write:
 		return len(p), nil
 	case <-c.writeDeadline.Wait():
-		if c.cancelled.CompareAndSwap(false, true) {
-			c.stream.Cancel()
-		}
+		c.access.Lock()
+		c.cancelLocked()
+		c.access.Unlock()
 		for {
 			select {
 			case <-c.write:
@@ -266,11 +267,8 @@ func (c *BidirectionalConn) Close() error {
 	}
 
 	close(c.close)
+	c.cancelLocked()
 	c.access.Unlock()
-
-	if c.cancelled.CompareAndSwap(false, true) {
-		c.stream.Cancel()
-	}
 	return nil
 }
 
@@ -296,6 +294,31 @@ func (c *BidirectionalConn) SetReadDeadline(t time.Time) error {
 func (c *BidirectionalConn) SetWriteDeadline(t time.Time) error {
 	c.writeDeadline.Set(t)
 	return nil
+}
+
+// WaitConnected returns when the stream has a connection to the server, whatever comes in answer to it later. VPN4TV.
+func (c *BidirectionalConn) WaitConnected(ctx context.Context) error {
+	select {
+	case <-c.ready:
+		return nil
+	case <-c.done:
+		return c.err
+	case <-c.close:
+		return net.ErrClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Failed says that the stream was ended by an error of the network or of the protocol, not by its end nor by Close. VPN4TV.
+func (c *BidirectionalConn) Failed() bool {
+	select {
+	case <-c.done:
+		var netError NetError
+		return errors.As(c.err, &netError)
+	default:
+		return false
+	}
 }
 
 func (c *BidirectionalConn) WaitForHeaders() (map[string]string, error) {

@@ -3,12 +3,9 @@ package naive
 import (
 	"bufio"
 	"net"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	E "github.com/sagernet/sing/common/exceptions"
 )
 
 const (
@@ -21,42 +18,7 @@ const (
 	// ends what it knows sooner (DNS, STUN and NTP after 10 s, QUIC after 30) and keeps the rest for five minutes, each a
 	// stream the server has to hold.
 	packetStreamIdle = 2 * time.Minute
-
-	// A server written in Go (Caddy) takes 250 streams in one HTTP/2 connection. What comes after them waits for a stream to
-	// end, and in the connection of TCP that stopped the pages as well (vpn4tv-7f's stand, 2026-12-30).
-	udpFlowsPerConnection = 200
-	udpConnections        = 4
 )
-
-// VPN4TV: the connections to the server one kind of UDP has, apart from the one TCP uses. In a common connection a call waited
-// for what a download had put before it: 391 ms instead of 65 at one percent of loss. For the same reason calls and games
-// are apart from QUIC, which is a download itself. A connection is opened when the first flow needs it.
-type udpPool struct {
-	kind   string
-	access sync.Mutex
-	flows  [udpConnections]int
-}
-
-// take finds a connection with room for one more flow and names it; release gives the room back.
-func (p *udpPool) take() (connection string, release func(), err error) {
-	p.access.Lock()
-	defer p.access.Unlock()
-	for i := range p.flows {
-		if p.flows[i] >= udpFlowsPerConnection {
-			continue
-		}
-		p.flows[i]++
-		var once sync.Once
-		return p.kind + "-" + strconv.Itoa(i), func() {
-			once.Do(func() {
-				p.access.Lock()
-				p.flows[i]--
-				p.access.Unlock()
-			})
-		}, nil
-	}
-	return "", nil, E.New("too many UDP flows at once: ", udpConnections*udpFlowsPerConnection)
-}
 
 // VPN4TV: the connection under UDP over TCP. Every read and every write of a naive connection is a trip to Chromium's
 // network thread and back, and UDP over TCP took five reads for one packet (family, address, port, length, data) and a write

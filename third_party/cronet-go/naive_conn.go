@@ -171,7 +171,7 @@ func (p *paddingConn) writerMTU() int {
 }
 
 func (p *paddingConn) readerReplaceable() bool {
-	return p.readPadding == paddingCount
+	return p.readPadding == paddingCount && p.paddingRemaining == 0
 }
 
 func (p *paddingConn) writerReplaceable() bool {
@@ -182,7 +182,11 @@ type NaiveConn interface {
 	net.Conn
 	Handshake() error
 	HandshakeContext(ctx context.Context) error
+	// VPN4TV: see BidirectionalConn.
+	WaitConnected(ctx context.Context) error
+	Failed() bool
 }
+
 type naiveConn struct {
 	net.Conn
 	ctx    context.Context
@@ -194,6 +198,9 @@ type naiveConn struct {
 func NewNaiveConn(ctx context.Context, conn *BidirectionalConn, l logger.ContextLogger) NaiveConn {
 	return &naiveConn{Conn: conn, ctx: ctx, conn: conn, logger: l}
 }
+
+func (c *naiveConn) WaitConnected(ctx context.Context) error { return c.conn.WaitConnected(ctx) }
+func (c *naiveConn) Failed() bool                            { return c.conn.Failed() }
 
 func (c *naiveConn) Handshake() error {
 	headers, err := c.conn.WaitForHeaders()
