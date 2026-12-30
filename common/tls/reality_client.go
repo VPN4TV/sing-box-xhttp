@@ -143,6 +143,14 @@ func (e *RealityClientConfig) Client(conn net.Conn) (Conn, error) {
 	return ClientHandshake(context.Background(), conn, e)
 }
 
+// VPN4TV: the version of Xray the client names to the server, where only the server can read it. The server compares it with
+// its minClientVer and maxClientVer and does nothing else with it. Xray 26.7.11 and 26.7.28, the last stable release from July
+// to October 2026, took 26.3.27 for the least when the setting was left out, and turned away every client that named
+// less, ours with its 1.8.1 among them, whatever it sent: the same key worked in Happ (reports 7A68S7, EBWXFB, D5X7VG).
+// What the number stands for there is a ClientHello as today's browsers send it, X25519MLKEM768 included, and ours is one.
+// This is the release our client was checked against. A server that takes any version (all others by default) takes this one.
+var realityClientVersion = [3]byte{26, 12, 22}
+
 func (e *RealityClientConfig) ClientHandshake(ctx context.Context, conn net.Conn) (aTLS.Conn, error) {
 	verifier := &realityVerifier{
 		serverName: e.uClient.ServerName(),
@@ -229,9 +237,7 @@ func (e *RealityClientConfig) ClientHandshake(ctx context.Context, conn net.Conn
 	}
 	binary.BigEndian.PutUint64(hello.SessionId, uint64(nowTime.Unix()))
 
-	hello.SessionId[0] = 1
-	hello.SessionId[1] = 8
-	hello.SessionId[2] = 1
+	copy(hello.SessionId, realityClientVersion[:])
 	binary.BigEndian.PutUint32(hello.SessionId[4:], uint32(time.Now().Unix()))
 	copy(hello.SessionId[8:], e.shortID[:])
 	if debug.Enabled {
