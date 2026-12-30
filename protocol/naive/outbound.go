@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/pem"
 	"net"
+	"os"
 	"strings"
 
 	"github.com/sagernet/cronet-go"
@@ -35,10 +36,12 @@ func RegisterOutbound(registry *outbound.Registry) {
 
 type Outbound struct {
 	outbound.Adapter
-	ctx       context.Context
-	logger    logger.ContextLogger
-	client    *cronet.NaiveClient
-	uotClient *uot.Client
+	ctx    context.Context
+	logger logger.ContextLogger
+	client *cronet.NaiveClient
+	// VPN4TV: UDP over TCP, nil without it: QUIC and the rest of UDP, each in connections of its own (udpPool).
+	uotQUIC *uot.Client
+	uotRest *uot.Client
 	// VPN4TV: the Cronet engine starts beside the service (iOS/tvOS: at the
 	// first connection), see engine_start.go. startEngine and closeEngine are
 	// the client's, fields for the tests.
@@ -202,16 +205,14 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if err != nil {
 		return nil, err
 	}
-	var uotClient *uot.Client
+	var uotQUIC, uotRest *uot.Client
 	uotOptions := common.PtrValueOrDefault(options.UDPOverTCP)
 	if uotOptions.Enabled {
-		uotClient = &uot.Client{
-			Dialer:  &naiveDialer{client},
-			Version: uotOptions.Version,
-		}
+		uotQUIC = &uot.Client{Dialer: &naiveDialer{client, &udpPool{kind: "quic"}}, Version: uotOptions.Version}
+		uotRest = &uot.Client{Dialer: &naiveDialer{client, &udpPool{kind: "udp"}}, Version: uotOptions.Version}
 	}
 	var networks []string
-	if uotClient != nil {
+	if uotQUIC != nil {
 		networks = []string{N.NetworkTCP, N.NetworkUDP}
 	} else {
 		networks = []string{N.NetworkTCP}
@@ -221,7 +222,8 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		ctx:         ctx,
 		logger:      logger,
 		client:      client,
-		uotClient:   uotClient,
+		uotQUIC:     uotQUIC,
+		uotRest:     uotRest,
 		engine:      newEngineStart(),
 		closeEngine: client.Close,
 	}
@@ -258,24 +260,32 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 		h.logger.InfoContext(ctx, "outbound connection to ", destination)
 		return h.client.DialEarly(ctx, destination)
 	case N.NetworkUDP:
-		if h.uotClient == nil {
+		if h.uotQUIC == nil {
 			return nil, E.New("UDP is not supported unless UDP over TCP is enabled")
 		}
 		h.logger.InfoContext(ctx, "outbound UoT packet connection to ", destination)
-		return h.uotClient.DialContext(ctx, network, destination)
+		return h.uotFor(destination).DialContext(ctx, network, destination)
 	default:
 		return nil, E.Extend(N.ErrUnknownNetwork, network)
 	}
 }
 
 func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	if h.uotClient == nil {
+	if h.uotQUIC == nil {
 		return nil, E.New("UDP is not supported unless UDP over TCP is enabled")
 	}
 	if err := h.ensureStarted(ctx); err != nil {
 		return nil, err
 	}
-	return h.uotClient.ListenPacket(ctx, destination)
+	h.logger.InfoContext(ctx, "outbound UoT packet connection to ", destination)
+	return h.uotFor(destination).ListenPacket(ctx, destination)
+}
+
+func (h *Outbound) uotFor(destination M.Socksaddr) *uot.Client {
+	if destination.Port == 443 {
+		return h.uotQUIC
+	}
+	return h.uotRest
 }
 
 func (h *Outbound) InterfaceUpdated() {
@@ -295,7 +305,8 @@ func (h *Outbound) Client() *cronet.NaiveClient {
 }
 
 type naiveDialer struct {
-	*cronet.NaiveClient
+	client *cronet.NaiveClient
+	pool   *udpPool
 }
 
 // VPN4TV: UDP over TCP is asked for as a connection to a name the server knows (uot.MagicAddress), and the name comes with no port.
@@ -305,5 +316,18 @@ func (d *naiveDialer) DialContext(ctx context.Context, network string, destinati
 	if destination.IsDomain() && destination.Port == 0 {
 		destination.Port = 443
 	}
-	return d.NaiveClient.DialEarly(ctx, destination)
+	connection, release, err := d.pool.take()
+	if err != nil {
+		return nil, err
+	}
+	conn, err := d.client.DialEarlyIn(ctx, destination, connection)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	return newPacketStream(conn, packetStreamIdle, release), nil
+}
+
+func (d *naiveDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	return nil, os.ErrInvalid
 }
