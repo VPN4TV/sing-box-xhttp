@@ -240,29 +240,3 @@ func TestASilentFlowIsClosed(t *testing.T) {
 		t.Fatalf("its place was given back %d times", n)
 	}
 }
-
-func TestFlowsFillOneConnectionAfterAnother(t *testing.T) {
-	pool := &udpPool{kind: "udp"}
-	releases := make(map[string][]func())
-	for i := range udpConnections * udpFlowsPerConnection {
-		connection, release, err := pool.take()
-		if err != nil {
-			t.Fatalf("flow %d: %v", i, err)
-		}
-		releases[connection] = append(releases[connection], release)
-	}
-	if len(releases) != udpConnections || len(releases["udp-0"]) != udpFlowsPerConnection || len(releases["udp-3"]) != udpFlowsPerConnection {
-		t.Fatalf("%d connections, %d flows in the first, %d in the last", len(releases), len(releases["udp-0"]), len(releases["udp-3"]))
-	}
-	if _, _, err := pool.take(); err == nil {
-		t.Fatal("no end to the flows")
-	}
-	releases["udp-1"][0]()
-	releases["udp-1"][0]() // twice is once
-	if connection, _, err := pool.take(); err != nil || connection != "udp-1" {
-		t.Fatalf("%q, %v, want the connection a flow has left", connection, err)
-	}
-	if _, _, err := pool.take(); err == nil {
-		t.Fatal("one place was given back twice")
-	}
-}

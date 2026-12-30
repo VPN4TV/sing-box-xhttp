@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/sagernet/cronet-go"
 	_ "github.com/sagernet/cronet-go/all"
@@ -39,7 +40,8 @@ type Outbound struct {
 	ctx    context.Context
 	logger logger.ContextLogger
 	client *cronet.NaiveClient
-	// VPN4TV: UDP over TCP, nil without it: QUIC and the rest of UDP, each in connections of its own (udpPool).
+	// VPN4TV: the connections to the server (connection_pool.go), and UDP over TCP, nil without it: QUIC and the rest of UDP.
+	tcp     *naiveDialer
 	uotQUIC *uot.Client
 	uotRest *uot.Client
 	// VPN4TV: the Cronet engine starts beside the service (iOS/tvOS: at the
@@ -208,8 +210,8 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	var uotQUIC, uotRest *uot.Client
 	uotOptions := common.PtrValueOrDefault(options.UDPOverTCP)
 	if uotOptions.Enabled {
-		uotQUIC = &uot.Client{Dialer: &naiveDialer{client, &udpPool{kind: "quic"}}, Version: uotOptions.Version}
-		uotRest = &uot.Client{Dialer: &naiveDialer{client, &udpPool{kind: "udp"}}, Version: uotOptions.Version}
+		uotQUIC = &uot.Client{Dialer: &packetDialer{naiveDialer{ctx, client, newUDPPool("quic")}}, Version: uotOptions.Version}
+		uotRest = &uot.Client{Dialer: &packetDialer{naiveDialer{ctx, client, newUDPPool("udp")}}, Version: uotOptions.Version}
 	}
 	var networks []string
 	if uotQUIC != nil {
@@ -222,6 +224,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		ctx:         ctx,
 		logger:      logger,
 		client:      client,
+		tcp:         &naiveDialer{ctx, client, newTCPPool()},
 		uotQUIC:     uotQUIC,
 		uotRest:     uotRest,
 		engine:      newEngineStart(),
@@ -258,7 +261,11 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 	switch N.NetworkName(network) {
 	case N.NetworkTCP:
 		h.logger.InfoContext(ctx, "outbound connection to ", destination)
-		return h.client.DialEarly(ctx, destination)
+		conn, err := h.tcp.dial(ctx, destination)
+		if err != nil {
+			return nil, err
+		}
+		return conn, nil
 	case N.NetworkUDP:
 		if h.uotQUIC == nil {
 			return nil, E.New("UDP is not supported unless UDP over TCP is enabled")
@@ -304,30 +311,73 @@ func (h *Outbound) Client() *cronet.NaiveClient {
 	return h.client
 }
 
+// naiveDialer opens streams to the server in the connections of a pool.
 type naiveDialer struct {
+	ctx    context.Context
 	client *cronet.NaiveClient
-	pool   *udpPool
+	pool   *connectionPool
 }
 
+func (d *naiveDialer) dial(ctx context.Context, destination M.Socksaddr) (*pooledConn, error) {
+	connection, mine, err := d.pool.enter(ctx)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := d.client.DialEarlyIn(ctx, destination, connection.name)
+	if err != nil {
+		if mine != nil {
+			d.pool.opened(connection, mine, err)
+		}
+		d.pool.leave(connection, true)
+		return nil, err
+	}
+	if mine != nil {
+		// Its own data goes at once; the others wait to hear that the connection is there.
+		go func() {
+			waiting, cancel := context.WithTimeout(d.ctx, openingTimeout)
+			defer cancel()
+			d.pool.opened(connection, mine, conn.WaitConnected(waiting))
+		}()
+	}
+	return &pooledConn{NaiveConn: conn, leave: func(broken bool) { d.pool.leave(connection, broken) }}, nil
+}
+
+// pooledConn gives its place in the connection back when it is closed.
+type pooledConn struct {
+	cronet.NaiveConn
+	once  sync.Once
+	leave func(broken bool)
+}
+
+func (c *pooledConn) Close() error {
+	c.once.Do(func() { c.leave(c.NaiveConn.Failed()) })
+	return c.NaiveConn.Close()
+}
+
+func (c *pooledConn) Upstream() any           { return c.NaiveConn }
+func (c *pooledConn) ReaderReplaceable() bool { return true }
+func (c *pooledConn) WriterReplaceable() bool { return true }
+
+// packetDialer opens the streams UDP over TCP runs in.
+//
 // VPN4TV: UDP over TCP is asked for as a connection to a name the server knows (uot.MagicAddress), and the name comes with no port.
 // A naive server passes the CONNECT on: Caddy's forwardproxy refuses port 0 itself, and with an upstream by SOCKS5 its client
 // (golang.org/x/net) does. The other end looks at the name alone, so the port is an ordinary one.
-func (d *naiveDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+type packetDialer struct {
+	naiveDialer
+}
+
+func (d *packetDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	if destination.IsDomain() && destination.Port == 0 {
 		destination.Port = 443
 	}
-	connection, release, err := d.pool.take()
+	conn, err := d.dial(ctx, destination)
 	if err != nil {
 		return nil, err
 	}
-	conn, err := d.client.DialEarlyIn(ctx, destination, connection)
-	if err != nil {
-		release()
-		return nil, err
-	}
-	return newPacketStream(conn, packetStreamIdle, release), nil
+	return newPacketStream(conn, packetStreamIdle, nil), nil
 }
 
-func (d *naiveDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+func (d *packetDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	return nil, os.ErrInvalid
 }
