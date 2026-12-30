@@ -3,6 +3,7 @@ package naive
 import (
 	"context"
 	"errors"
+	"net"
 	"testing"
 	"time"
 )
@@ -82,6 +83,55 @@ func TestABurstOpensOneConnection(t *testing.T) {
 			if _, opening, err := pool.enter(context.Background()); err != nil || opening == nil {
 				t.Fatalf("%v, %v, want a new try", opening, err)
 			}
+		}
+	}
+}
+
+// An app closes the flow that opens the connection before it is there: another flow opens it, and nobody else notices.
+func TestTheNextFlowOpensWhatTheFirstGaveUp(t *testing.T) {
+	for _, closed := range []error{net.ErrClosed, context.Canceled} {
+		pool := newTCPPool()
+		first, mine, _ := pool.enter(context.Background())
+		type entered struct {
+			opens *opening
+			err   error
+		}
+		const others = 100
+		results := make(chan entered, others)
+		for range others {
+			go func() {
+				_, opens, err := pool.enter(context.Background())
+				results <- entered{opens, err}
+			}()
+		}
+		for {
+			pool.access.Lock()
+			waiting := first.flows
+			pool.access.Unlock()
+			if waiting == others+1 {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		pool.leave(first, false)
+		pool.opened(first, mine, closed)
+		next := <-results
+		if next.err != nil || next.opens == nil {
+			t.Fatalf("%v, %v, want the flow that opens the connection now", next.opens, next.err)
+		}
+		select {
+		case early := <-results:
+			t.Fatalf("a second flow came through before the connection is there: %v, %v", early.opens, early.err)
+		case <-time.After(100 * time.Millisecond):
+		}
+		pool.opened(first, next.opens, nil)
+		for range others - 1 {
+			if result := <-results; result.err != nil || result.opens != nil {
+				t.Fatalf("%v, %v, want a place in the connection", result.opens, result.err)
+			}
+		}
+		if first.flows != others || !first.open {
+			t.Fatalf("%d flows, open %v", first.flows, first.open)
 		}
 	}
 }

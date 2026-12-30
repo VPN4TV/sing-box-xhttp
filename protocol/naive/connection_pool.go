@@ -2,6 +2,8 @@ package naive
 
 import (
 	"context"
+	"errors"
+	"net"
 	"strconv"
 	"sync"
 	"time"
@@ -64,37 +66,46 @@ func newUDPPool(kind string) *connectionPool {
 // enter finds the connection for one more flow. When it returns an opening the flow is the one that opens the connection, and
 // has to tell opened how that went.
 func (p *connectionPool) enter(ctx context.Context) (*poolConnection, *opening, error) {
-	p.access.Lock()
-	connection := p.roomLocked()
-	if connection == nil {
+	for {
+		p.access.Lock()
+		connection := p.roomLocked()
+		if connection == nil {
+			p.access.Unlock()
+			return nil, nil, E.New("too many UDP flows at once: ", connectionsPerKind*flowsPerConnection)
+		}
+		connection.flows++
+		if connection.open {
+			p.access.Unlock()
+			return connection, nil, nil
+		}
+		others := connection.opening
+		if others == nil {
+			mine := &opening{done: make(chan struct{})}
+			connection.opening = mine
+			p.access.Unlock()
+			return connection, mine, nil
+		}
 		p.access.Unlock()
-		return nil, nil, E.New("too many UDP flows at once: ", connectionsPerKind*flowsPerConnection)
+		select {
+		case <-others.done:
+			if others.err == nil {
+				return connection, nil, nil
+			}
+			p.leave(connection, false)
+			if !others.givenUp() {
+				return nil, nil, others.err
+			}
+		case <-ctx.Done():
+			p.leave(connection, false)
+			return nil, nil, ctx.Err()
+		}
 	}
-	connection.flows++
-	if connection.open {
-		p.access.Unlock()
-		return connection, nil, nil
-	}
-	if connection.opening == nil {
-		mine := &opening{done: make(chan struct{})}
-		connection.opening = mine
-		p.access.Unlock()
-		return connection, mine, nil
-	}
-	others := connection.opening
-	p.access.Unlock()
-	var err error
-	select {
-	case <-others.done:
-		err = others.err
-	case <-ctx.Done():
-		err = ctx.Err()
-	}
-	if err != nil {
-		p.leave(connection, false)
-		return nil, nil, err
-	}
-	return connection, nil, nil
+}
+
+// givenUp: the app closed the flow that was opening the connection. That says nothing of the server, so one of those who wait
+// opens it instead.
+func (o *opening) givenUp() bool {
+	return errors.Is(o.err, net.ErrClosed) || errors.Is(o.err, context.Canceled)
 }
 
 func (p *connectionPool) roomLocked() *poolConnection {
