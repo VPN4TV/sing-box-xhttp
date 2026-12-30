@@ -299,3 +299,6 @@ replace golang.getoutline.org/sdk/x => golang.getoutline.org/sdk/x v0.1.0
 replace github.com/metacubex/utls => ./third_party/utls
 
 replace github.com/xtls/xray-core => ./third_party/xray-core
+
+// VPN4TV: UDP over TCP of naive in a connection of its own, see third_party/cronet-go/PATCHES.md.
+replace github.com/sagernet/cronet-go => ./third_party/cronet-go
