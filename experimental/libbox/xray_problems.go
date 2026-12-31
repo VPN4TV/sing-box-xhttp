@@ -50,6 +50,13 @@ func (l *xrayProblemLog) Handle(msg xraylog.Message) {
 	}
 }
 
+// xrayServerLeftOut: see newXrayInstance. The log of the bridge is cleared before
+// a start, so its line stays with this one.
+func xrayServerLeftOut(reason string) {
+	xrayProblems.add(time.Now(), "[Warning] "+reason)
+	bridgeServerLeftOut("xhttp", reason)
+}
+
 // kept: warnings and errors, and the info lines of a failure; xray writes a
 // connection it could not carry ("failed to process outbound traffic > … dial
 // tcp …: i/o timeout") at info.
