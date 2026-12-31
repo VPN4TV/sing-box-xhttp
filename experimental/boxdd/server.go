@@ -219,6 +219,7 @@ func (d *Daemon) startServiceLocked(ctx context.Context, ownerUserID string, con
 			return err
 		}
 	}
+	openTunnelFirewall(configContent)
 	err = d.startedService.StartOrReloadService(ctx, configContent, nil)
 	if err != nil && d.platform != nil {
 		return E.Errors(err, d.platform.ResetPlatformOptions())
@@ -243,6 +244,7 @@ func (d *Daemon) stopServiceLocked(ownerUserID string) error {
 			return err
 		}
 	}
+	closeTunnelFirewall()
 	directory := userWorkingDirectory(ownerUserID)
 	crashReportError := tagUnownedReports(filepath.Join(directory, crashReportsDirectoryName), ownerUserID)
 	if crashReportError != nil {
@@ -266,6 +268,7 @@ func (d *Daemon) Close() {
 		_ = d.platform.ResetPlatformOptions()
 	}
 	_ = d.startedService.CloseService()
+	closeTunnelFirewall()
 	d.startedService.Close()
 	if d.platform != nil {
 		_ = d.platform.Close()

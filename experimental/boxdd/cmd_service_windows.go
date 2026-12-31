@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -258,6 +259,7 @@ func serviceUninstall() error {
 		return E.Cause(err, "open service")
 	}
 	defer service.Close()
+	executablePaths := serviceExecutablePaths(service)
 	err = stopServiceAndWait(service)
 	if err != nil {
 		log.Warn("stop service: ", err)
@@ -270,7 +272,31 @@ func serviceUninstall() error {
 	if err != nil {
 		log.Warn("remove event log source: ", err)
 	}
+	// VPN4TV: nothing of the tunnel stays in Windows after the uninstaller.
+	removeTunnelFirewallRules(executablePaths...)
+	err = removeWintunDriver()
+	if err != nil {
+		log.Warn("remove the Wintun driver: ", err)
+	}
 	return nil
+}
+
+// serviceExecutablePaths returns the paths the firewall rule of the tunnel can be
+// named after: the one in the service's settings and the one of this command.
+func serviceExecutablePaths(service *mgr.Service) []string {
+	var executablePaths []string
+	config, err := service.Config()
+	if err == nil {
+		arguments, parseError := windows.DecomposeCommandLine(config.BinaryPathName)
+		if parseError == nil && len(arguments) > 0 {
+			executablePaths = append(executablePaths, arguments[0])
+		}
+	}
+	executablePath, err := tunnelExecutablePath()
+	if err == nil && !slices.Contains(executablePaths, executablePath) {
+		executablePaths = append(executablePaths, executablePath)
+	}
+	return executablePaths
 }
 
 func serviceStart() error {

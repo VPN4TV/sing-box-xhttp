@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/sagernet/sing-box/cmd/internal/build_shared"
@@ -123,6 +124,12 @@ func buildTags(operatingSystem string, architecture string, cgoEnabled bool) ([]
 		return nil, E.Cause(err, "read build tags")
 	}
 	tags := strings.Split(strings.TrimSpace(string(content)), ",")
+	// VPN4TV: with_usbip brings the kernel drivers of VirtualBox USB and usbip-win2
+	// into the daemon for Windows, and the application has no use for USB/IP. WinDivert
+	// is out for the same reason: with_windivert is not in the list either.
+	if operatingSystem == "windows" {
+		tags = slices.DeleteFunc(tags, func(tag string) bool { return tag == "with_usbip" })
+	}
 	// A Linux daemon cross-built without cgo still gets naive through purego,
 	// like Windows: the package ships libcronet.so next to the daemon, which
 	// is the first place the loader looks.

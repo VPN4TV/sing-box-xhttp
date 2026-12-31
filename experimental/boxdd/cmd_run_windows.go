@@ -102,12 +102,19 @@ func (s *windowsService) Execute(arguments []string, requests <-chan svc.ChangeR
 		serviceLogError(E.New("unexpected service command: ", uint32(request.Cmd)))
 	}
 	statuses <- svc.Status{State: svc.StopPending}
-	watchdog := time.AfterFunc(3*time.Second, func() {
+	closed := make(chan struct{})
+	go func() {
+		d.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(3 * time.Second):
+		// VPN4TV: the process ends in an orderly way all the same. It used to leave by
+		// os.Exit, Windows took that for a crash and started the service again five
+		// seconds later, in the middle of an uninstall or an update.
 		serviceLogError(E.New("daemon did not close"))
-		os.Exit(1)
-	})
-	d.Close()
-	watchdog.Stop()
+	}
 	statuses <- svc.Status{State: svc.Stopped}
 	return
 }

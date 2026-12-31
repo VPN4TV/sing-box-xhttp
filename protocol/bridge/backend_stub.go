@@ -1,4 +1,4 @@
-//go:build !linux && !darwin && !(windows && (amd64 || 386))
+//go:build !linux && !darwin && !(windows && (amd64 || 386) && with_windivert)
 
 package bridge
 

@@ -284,6 +284,7 @@ func (d *Daemon) cleanFailedStartLocked(ownerUserID string, options startOptions
 	if d.startedService.Instance() != nil {
 		_ = d.startedService.CloseService()
 	}
+	closeTunnelFirewall()
 	directory := userWorkingDirectory(ownerUserID)
 	crashReportError := tagUnownedReports(filepath.Join(directory, crashReportsDirectoryName), ownerUserID)
 	oomReportError := tagUnownedReports(filepath.Join(directory, oomReportsDirectoryName), ownerUserID)
