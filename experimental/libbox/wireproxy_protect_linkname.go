@@ -1,6 +1,7 @@
 package libbox
 
 import (
+	"strings"
 	"syscall"
 	_ "unsafe"
 
@@ -21,7 +22,19 @@ type controlFn = func(network, address string, c syscall.RawConn) error
 var awgControlFns []controlFn
 
 func init() {
-	awgControlFns = append(awgControlFns, func(network, address string, c syscall.RawConn) error {
-		return bridgeControl(network, address, c)
-	})
+	awgControlFns = append(awgControlFns, controlAwgSocket)
+}
+
+// controlAwgSocket: a device opens an IPv4 and an IPv6 socket. Where the
+// interface has no IPv6, Windows does not take it for an IPv6 socket ("An
+// invalid argument was supplied"), and that ended the start of a server reached
+// over IPv4. EAFNOSUPPORT is the one error the device goes on from, with the
+// other socket alone.
+func controlAwgSocket(network, address string, c syscall.RawConn) error {
+	err := bridgeControl(network, address, c)
+	if err != nil && strings.HasSuffix(network, "6") {
+		wireproxyLog("no IPv6 socket: %v", err)
+		return syscall.EAFNOSUPPORT
+	}
+	return err
 }

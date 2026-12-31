@@ -575,9 +575,12 @@ func TestHeldWireproxyBridgeOpensItsSocketsLate(t *testing.T) {
 	var running atomic.Bool
 	var bound atomic.Int32
 	hook := vpn4tvbridge.ProtectHook
-	vpn4tvbridge.ProtectHook = func(string, string, syscall.RawConn) error {
+	vpn4tvbridge.ProtectHook = func(network string, _ string, _ syscall.RawConn) error {
 		if !running.Load() {
 			return errors.New("no route to internet")
+		}
+		if network == "udp6" { // as Windows says of an interface without IPv6
+			return errors.New("an invalid argument was supplied")
 		}
 		bound.Add(1)
 		return nil
