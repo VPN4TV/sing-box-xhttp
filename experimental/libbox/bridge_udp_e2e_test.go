@@ -18,6 +18,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
+	"github.com/amnezia-vpn/amneziawg-go/v3/device"
+	"github.com/amnezia-vpn/amneziawg-go/v3/tun/netstack"
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
@@ -469,6 +472,108 @@ func TestWireproxyBridgeUDPThroughWireGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 	echoThrough(t, "udp over tcp after drops", conn, echo, echo)
+}
+
+// startAwg31Server is startWireGuardServer with AmneziaWG 3.1 on both ends:
+// padding, a protected header, random trailers. The client INI it returns is
+// what the apps hand over.
+func startAwg31Server(t *testing.T) string {
+	t.Helper()
+	serverPrivate, serverPublic := x25519Pair(t)
+	clientPrivate, clientPublic := x25519Pair(t)
+	headerKey := make([]byte, 32)
+	if _, err := rand.Read(headerKey); err != nil {
+		t.Fatal(err)
+	}
+	serverIP := netip.MustParseAddr("10.77.0.1")
+	tunDevice, tnet, err := netstack.CreateNetTUN([]netip.Addr{serverIP}, nil, 1280)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := freeUDPPort(t)
+	held := newAwgHeldTun(tunDevice) // the server's own first answer counts too
+	server := device.NewDevice(held, conn.NewDefaultBind(), device.NewLogger(device.LogLevelSilent, ""))
+	t.Cleanup(server.Close)
+	if err := server.IpcSet(fmt.Sprintf("private_key=%s\nlisten_port=%d\ns1=24\ns2=24\ns3=24\ns4=24\nh1=1\nh2=2\nh3=3\nh4=4\nheader_protection_key=%s\nrandom_trailers=true\npublic_key=%s\nallowed_ip=10.77.0.2/32\n",
+		hex.EncodeToString(serverPrivate), port, hex.EncodeToString(headerKey), hex.EncodeToString(clientPublic))); err != nil {
+		t.Fatal(err)
+	}
+	held.release()
+	if err := server.Up(); err != nil {
+		t.Fatal(err)
+	}
+	tcpEcho, err := tnet.ListenTCPAddrPort(netip.AddrPortFrom(serverIP, 80))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { tcpEcho.Close() })
+	go serveStreamEcho(tcpEcho)
+	return fmt.Sprintf(`[Interface]
+PrivateKey = %s
+Address = 10.77.0.2/32
+MTU = 1280
+Jc = 4
+Jmin = 10
+Jmax = 50
+S1 = 24
+S2 = 24
+S3 = 24
+S4 = 24
+H1 = 1
+H2 = 2
+H3 = 3
+H4 = 4
+HeaderProtectionKey = %s
+RandomTrailers = on
+
+[Peer]
+PublicKey = %s
+AllowedIPs = 10.77.0.0/24
+Endpoint = 127.0.0.1:%d
+PersistentKeepalive = 25
+`, base64.StdEncoding.EncodeToString(clientPrivate), base64.StdEncoding.EncodeToString(headerKey), base64.StdEncoding.EncodeToString(serverPublic), port)
+}
+
+// The first packet through a fresh AmneziaWG tunnel arrives, start after start
+// (awgHeldTun). It is the SYN here: lost, it is repeated only after a second.
+func TestWireproxyBridgeKeepsTheFirstPacket(t *testing.T) {
+	ini := startAwg31Server(t)
+	for start := 1; start <= 8; start++ {
+		bridgePort := freePort(t)
+		config, _ := json.Marshal(wireproxyConfig{Endpoints: []wireproxyEndpoint{{
+			INI: ini, Port: bridgePort, Listen: "127.0.0.1", Username: "bridge", Password: "pass-1234",
+		}}})
+		if err := StartWireproxyBridge(string(config)); err != nil {
+			t.Fatal(err)
+		}
+		began := time.Now()
+		tcpRoundTrip(t, M.ParseSocksaddrHostPort("127.0.0.1", uint16(bridgePort)), M.ParseSocksaddrHostPort("10.77.0.1", 80))
+		if took := time.Since(began); took > 700*time.Millisecond {
+			t.Errorf("start %d: the first connection took %s: its first packet was lost", start, took)
+		}
+		_ = StopWireproxyBridge()
+		// The server takes a second handshake within 20 ms for a flood.
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// A device that refuses its configuration closes: the held reader must not keep it.
+func TestAwgHeldTunClosesUnconfigured(t *testing.T) {
+	tunDevice, _, err := netstack.CreateNetTUN([]netip.Addr{netip.MustParseAddr("10.77.0.2")}, nil, 1280)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev := device.NewDevice(newAwgHeldTun(tunDevice), conn.NewDefaultBind(), device.NewLogger(device.LogLevelSilent, ""))
+	closed := make(chan struct{})
+	go func() {
+		dev.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the device does not close while its reader is held")
+	}
 }
 
 // A question lost on the way to the tunnel's DNS is asked again within a second
