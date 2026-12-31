@@ -78,8 +78,8 @@ var (
 )
 
 // StartWireproxyBridge parses the config JSON, starts one AmneziaWG device
-// plus one SOCKS5 inbound per endpoint, and returns nil on success. If a
-// previous bridge is running it is stopped first.
+// plus one SOCKS5 inbound per endpoint, and returns nil when at least one of
+// them runs. If a previous bridge is running it is stopped first.
 func StartWireproxyBridge(configJSON string) error {
 	wireproxyMu.Lock()
 	defer wireproxyMu.Unlock()
@@ -96,6 +96,11 @@ func StartWireproxyBridge(configJSON string) error {
 
 	// One cap on UDP sessions for the whole bridge.
 	sessions := newBridgeUDPSessions(wireproxyLog)
+	// An endpoint that does not start (a value this version does not take, a name
+	// that does not resolve) is left out, as in the Outline bridge: nobody listens
+	// on its port, sing-box marks the server dead, the others work. One bad server
+	// used to end the start of the whole VPN. An error only when none started.
+	var firstErr error
 	for i, ep := range cfg.Endpoints {
 		resolver := newBridgeResolver(pickBridgeDNS(ep.DNS, cfg.DNS), wireproxyLog)
 		if resolver != nil {
@@ -103,11 +108,18 @@ func StartWireproxyBridge(configJSON string) error {
 		}
 		runner, err := startOneAwgEndpoint(ep, resolver, sessions)
 		if err != nil {
-			stopWireproxyLocked()
-			return fmt.Errorf("wireproxy: endpoint %d: %w", i, err)
+			wireproxyLog("endpoint %d (port %d) left out: %v", i, ep.Port, err)
+			bridgeServerLeftOut("AmneziaWG", fmt.Sprintf("endpoint %d (port %d) left out: %v", i, ep.Port, err))
+			if firstErr == nil {
+				firstErr = fmt.Errorf("wireproxy: endpoint %d: %w", i, err)
+			}
+			continue
 		}
 		wireproxyRunners = append(wireproxyRunners, runner)
 		wireproxyLog("started endpoint %d on 127.0.0.127:%d", i, ep.Port)
+	}
+	if len(wireproxyRunners) == 0 {
+		return firstErr
 	}
 	return nil
 }
@@ -144,6 +156,10 @@ func startOneAwgEndpoint(ep wireproxyEndpoint, resolver *bridgeResolver, session
 		AllowNonUniqueSections: true,
 	}
 	cfg, err := ini.LoadSources(iniOpt, []byte(ep.INI))
+	if ini.IsErrDelimiterNotFound(err) {
+		// Its text quotes the line, which can hold a key, and goes to the log.
+		return nil, errors.New("load INI: a line without \"=\"")
+	}
 	if err != nil {
 		return nil, fmt.Errorf("load INI: %w", err)
 	}

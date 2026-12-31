@@ -8,6 +8,7 @@ import (
 	"io"
 	stdlog "log"
 	"net"
+	"net/url"
 	"strings"
 	"sync"
 	"syscall"
@@ -193,6 +194,16 @@ func StartOutlineBridge(configJSON string) error {
 
 	// One cap on UDP sessions for the whole bridge.
 	sessions := newBridgeUDPSessions(outlineLog)
+	// A key outline-sdk does not take leaves its endpoint out the same way as a
+	// missing key below. An error only when there were such and nothing started.
+	var firstErr error
+	leaveOut := func(i int, ep outlineEndpoint, err error) {
+		outlineLog("endpoint %d (port %d) left out: %v", i, ep.Port, err)
+		bridgeServerLeftOut("Outline", fmt.Sprintf("endpoint %d (port %d) left out: %v", i, ep.Port, err))
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
 	for i, ep := range cfg.Endpoints {
 		// An endpoint without a key (a dynamic key the app could not fetch) gets
 		// no listener. outline-sdk takes an empty config for no transport at all,
@@ -212,8 +223,8 @@ func StartOutlineBridge(configJSON string) error {
 		providers := newOutlineProviders(resolver)
 		dialer, err := providers.NewStreamDialer(context.Background(), ep.URL)
 		if err != nil {
-			stopOutlineLocked()
-			return fmt.Errorf("outline: build dialer for endpoint %d: %w", i, err)
+			leaveOut(i, ep, fmt.Errorf("outline: build dialer for endpoint %d: %w", i, withoutKeyURL(err)))
+			continue
 		}
 		udp := &bridgeUDP{
 			open:      newOutlinePacketOpener(providers, ep.URL, i),
@@ -224,11 +235,14 @@ func StartOutlineBridge(configJSON string) error {
 		listenAddr := fmt.Sprintf("%s:%d", endpointListenHost(ep.Listen), ep.Port)
 		ln, err := net.Listen("tcp", listenAddr)
 		if err != nil {
-			stopOutlineLocked()
-			return fmt.Errorf("outline: listen %s: %w", listenAddr, err)
+			leaveOut(i, ep, fmt.Errorf("outline: listen %s: %w", listenAddr, err))
+			continue
 		}
 		outlineListeners = append(outlineListeners, ln)
 		go runOutlineSocks(ln, dialer, udp, newBridgeSocksAuth(ep.Username, ep.Password))
+	}
+	if len(outlineListeners) == 0 {
+		return firstErr
 	}
 	return nil
 }
@@ -409,3 +423,13 @@ func pipe(a, b net.Conn) {
 
 // Reference syscall to avoid unused import in case future changes drop it.
 var _ = syscall.SIGTERM
+
+// withoutKeyURL takes the key out of an error of net/url, which quotes the whole
+// address it could not parse: the line goes to the log.
+func withoutKeyURL(err error) error {
+	var urlError *url.Error
+	if errors.As(err, &urlError) {
+		return urlError.Err
+	}
+	return err
+}

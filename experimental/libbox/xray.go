@@ -1,12 +1,10 @@
 package libbox
 
 import (
-	"strings"
 	"sync"
 
 	"github.com/xtls/xray-core/common/net"
 	xraycore "github.com/xtls/xray-core/core"
-	xrayserial "github.com/xtls/xray-core/infra/conf/serial"
 	xrayinternet "github.com/xtls/xray-core/transport/internet"
 
 	_ "github.com/xtls/xray-core/main/distro/all"
@@ -75,15 +73,7 @@ func StartXrayInstance(configJSON string) error {
 		xrayInstance = nil
 	}
 
-	cfg, err := xrayserial.DecodeJSONConfig(strings.NewReader(configJSON))
-	if err != nil {
-		return err
-	}
-	pbConfig, err := cfg.Build()
-	if err != nil {
-		return err
-	}
-	instance, err := xraycore.New(pbConfig)
+	instance, err := newXrayInstance(configJSON)
 	if err != nil {
 		return err
 	}
