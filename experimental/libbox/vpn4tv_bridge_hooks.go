@@ -8,7 +8,9 @@ import "github.com/sagernet/sing-box/experimental/vpn4tvbridge"
 func init() {
 	vpn4tvbridge.StartXrayHook = StartXrayInstance
 	vpn4tvbridge.StartOutlineHook = StartOutlineBridge
-	vpn4tvbridge.StartWireproxyHook = StartWireproxyBridge
+	vpn4tvbridge.StartWireproxyHook = holdWireproxyBridge
+	vpn4tvbridge.RaiseWireproxyHook = raiseWireproxyBridge
+	vpn4tvbridge.RebindWireproxyHook = rebindWireproxyBridge
 	vpn4tvbridge.StartOlcrtcHook = StartOlcrtcBridge
 	vpn4tvbridge.StopXrayHook = StopXrayInstance
 	vpn4tvbridge.StopOutlineHook = StopOutlineBridge

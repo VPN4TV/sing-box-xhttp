@@ -18,6 +18,7 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
+	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/service"
@@ -44,6 +45,8 @@ type Instance struct {
 	bridgeServerTags map[int]string
 	probeAccess      sync.Mutex
 	probePending     map[string]bool
+	// VPN4TV: ends followInterface.
+	unfollowInterface func()
 }
 
 // VPN4TV: how long after a bridge's client has connected its server is
@@ -303,7 +306,28 @@ func (i *Instance) Start() error {
 		return err
 	}
 	i.logBridgesLeftOut()
+	i.followInterface()
 	return nil
+}
+
+// followInterface: an AmneziaWG device keeps the socket it started with, bound
+// to the interface of that moment. When the computer moves to another network
+// (Wi-Fi to a cable) the socket has to follow.
+func (i *Instance) followInterface() {
+	networkManager := service.FromContext[adapter.NetworkManager](i.ctx)
+	if networkManager == nil || !i.bridgeConfig.NeedsRebind() {
+		return
+	}
+	monitor := networkManager.InterfaceMonitor()
+	if monitor == nil {
+		return
+	}
+	callback := monitor.RegisterCallback(func(defaultInterface *control.Interface, _ int) {
+		if defaultInterface != nil {
+			vpn4tvbridge.Rebind()
+		}
+	})
+	i.unfollowInterface = func() { monitor.UnregisterCallback(callback) }
 }
 
 func (i *Instance) logBridgesLeftOut() {
@@ -320,6 +344,9 @@ func (i *Instance) Close() error {
 	// one (no bridge config) started nothing — every bridged server stayed dead
 	// until the user reconnected.
 	if i.ownsBridges() {
+		if i.unfollowInterface != nil {
+			i.unfollowInterface()
+		}
 		vpn4tvbridge.Stop()
 	}
 	i.urlTestHistoryStorage.Close()

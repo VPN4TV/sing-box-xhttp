@@ -95,3 +95,43 @@ func TestABridgeThatFailsIsAnErrorWithoutOtherServers(t *testing.T) {
 		t.Fatalf("told twice: %v", again)
 	}
 }
+
+// The sockets of the AmneziaWG bridge open after sing-box has started. One that
+// cannot open them is left out like one that does not start.
+func TestAWireproxyBridgeThatCannotOpenItsSockets(t *testing.T) {
+	const ownServer = `{"type": "vless", "tag": "EE1", "server": "203.0.113.7", "server_port": 443},`
+	RaiseWireproxyHook = func() error { return errors.New("no route to internet") }
+	t.Cleanup(func() { RaiseWireproxyHook = nil })
+	for _, test := range []struct {
+		own     string
+		failing []string
+		wantErr bool
+	}{
+		{ownServer, []string{kindXray}, false},
+		{"", nil, false}, // xray has servers
+		{"", []string{kindXray}, true},
+	} {
+		StartXrayHook = func(string) error {
+			if slices.Contains(test.failing, kindXray) {
+				return errors.New("no")
+			}
+			return nil
+		}
+		StartWireproxyHook = func(string) error { return nil }
+		_, config, err := Extract(fmt.Sprintf(mixedProfile, test.own))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = Start(config); err != nil {
+			t.Fatal(err)
+		}
+		_ = config.LeftOut()
+		if err = StartLate(config); (err != nil) != test.wantErr {
+			t.Fatalf("own %q, failing %v: %v", test.own, test.failing, err)
+		}
+		if err == nil && len(config.LeftOut()) != 1 {
+			t.Fatal("the server left out is not named")
+		}
+	}
+	StartXrayHook, StartWireproxyHook = nil, nil
+}

@@ -1,6 +1,7 @@
 package libbox
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -69,8 +70,38 @@ type wireproxyEndpoint struct {
 }
 
 type awgRunner struct {
+	name     string // for the log
 	listener net.Listener
 	device   *device.Device
+	bind     conn.Bind
+	raised   chan struct{} // closed by raise
+	closed   chan struct{} // closed by close
+}
+
+// raise opens the device's sockets to the server and lets the clients in.
+func (r *awgRunner) raise() error {
+	if err := r.device.Up(); err != nil {
+		return fmt.Errorf("device up: %w", err)
+	}
+	// Protect the bound UDP sockets so WG traffic bypasses our own TUN.
+	protectAwgBind(r.bind)
+	close(r.raised)
+	return nil
+}
+
+func (r *awgRunner) isRaised() bool {
+	select {
+	case <-r.raised:
+		return true
+	default:
+		return false
+	}
+}
+
+func (r *awgRunner) close() {
+	close(r.closed)
+	_ = r.listener.Close()
+	r.device.Close()
 }
 
 var (
@@ -82,6 +113,66 @@ var (
 // plus one SOCKS5 inbound per endpoint, and returns nil when at least one of
 // them runs. If a previous bridge is running it is stopped first.
 func StartWireproxyBridge(configJSON string) error {
+	return startWireproxyBridge(configJSON, true)
+}
+
+// holdWireproxyBridge is StartWireproxyBridge for a process that learns its way
+// past the tunnel only once sing-box runs (the desktop daemon, the command
+// line). Before that bridgeControl knows no interface to bind a socket to, and
+// a device's socket could not be opened: "listen udp4 :0: no route to
+// internet", for every AmneziaWG and WireGuard key. The SOCKS ports listen at
+// once, so the first connections of sing-box find them, and those wait there
+// until raiseWireproxyBridge.
+func holdWireproxyBridge(configJSON string) error {
+	return startWireproxyBridge(configJSON, false)
+}
+
+// raiseWireproxyBridge opens the sockets of a held bridge. An endpoint that
+// cannot is left out; an error only when none is left.
+func raiseWireproxyBridge() error {
+	wireproxyMu.Lock()
+	defer wireproxyMu.Unlock()
+	var firstErr error
+	var raised []*awgRunner
+	for _, runner := range wireproxyRunners {
+		if !runner.isRaised() {
+			if err := runner.raise(); err != nil {
+				runner.close()
+				firstErr = cmp.Or(firstErr, leaveAwgEndpointOut(runner.name, err))
+				continue
+			}
+		}
+		raised = append(raised, runner)
+	}
+	wireproxyRunners = raised
+	if len(raised) == 0 {
+		return firstErr
+	}
+	return nil
+}
+
+// rebindWireproxyBridge opens the devices' sockets anew: bound to an interface,
+// they stay with the network the computer has just left.
+func rebindWireproxyBridge() {
+	wireproxyMu.Lock()
+	defer wireproxyMu.Unlock()
+	for _, runner := range wireproxyRunners {
+		if !runner.isRaised() {
+			continue
+		}
+		if err := runner.device.BindUpdate(); err != nil {
+			wireproxyLog("%s: sockets not opened anew: %v", runner.name, err)
+		}
+	}
+}
+
+func leaveAwgEndpointOut(name string, err error) error {
+	wireproxyLog("%s left out: %v", name, err)
+	bridgeServerLeftOut("AmneziaWG", fmt.Sprintf("%s left out: %v", name, err))
+	return fmt.Errorf("wireproxy: %s: %w", name, err)
+}
+
+func startWireproxyBridge(configJSON string, raise bool) error {
 	wireproxyMu.Lock()
 	defer wireproxyMu.Unlock()
 
@@ -107,13 +198,15 @@ func StartWireproxyBridge(configJSON string) error {
 		if resolver != nil {
 			wireproxyLog("endpoint %d: peer endpoints through DNS %s", i, resolver)
 		}
-		runner, err := startOneAwgEndpoint(ep, resolver, sessions)
-		if err != nil {
-			wireproxyLog("endpoint %d (port %d) left out: %v", i, ep.Port, err)
-			bridgeServerLeftOut("AmneziaWG", fmt.Sprintf("endpoint %d (port %d) left out: %v", i, ep.Port, err))
-			if firstErr == nil {
-				firstErr = fmt.Errorf("wireproxy: endpoint %d: %w", i, err)
+		name := fmt.Sprintf("endpoint %d (port %d)", i, ep.Port)
+		runner, err := startOneAwgEndpoint(name, ep, resolver, sessions)
+		if err == nil && raise {
+			if err = runner.raise(); err != nil {
+				runner.close()
 			}
+		}
+		if err != nil {
+			firstErr = cmp.Or(firstErr, leaveAwgEndpointOut(name, err))
 			continue
 		}
 		wireproxyRunners = append(wireproxyRunners, runner)
@@ -135,22 +228,17 @@ func StopWireproxyBridge() error {
 
 func stopWireproxyLocked() {
 	for _, r := range wireproxyRunners {
-		if r.listener != nil {
-			_ = r.listener.Close()
-		}
-		if r.device != nil {
-			r.device.Close()
-		}
+		r.close()
 	}
 	wireproxyRunners = nil
 }
 
-// startOneAwgEndpoint parses one wg-quick INI string, brings up an
-// amneziawg-go device against a netstack tun, protects its UDP socket,
-// and spawns a SOCKS5 inbound bound to <listen>:port that dials through
-// the netstack. With a resolver the [Peer] Endpoint names are resolved
-// through it first.
-func startOneAwgEndpoint(ep wireproxyEndpoint, resolver *bridgeResolver, sessions *bridgeUDPSessions) (*awgRunner, error) {
+// startOneAwgEndpoint parses one wg-quick INI string, configures an
+// amneziawg-go device against a netstack tun and spawns a SOCKS5 inbound
+// bound to <listen>:port that dials through the netstack. The device has no
+// socket yet and the clients wait: raise. With a resolver the [Peer] Endpoint
+// names are resolved through it first.
+func startOneAwgEndpoint(name string, ep wireproxyEndpoint, resolver *bridgeResolver, sessions *bridgeUDPSessions) (*awgRunner, error) {
 	iniOpt := ini.LoadOptions{
 		Insensitive:            true,
 		AllowShadows:           true,
@@ -210,13 +298,6 @@ func startOneAwgEndpoint(ep wireproxyEndpoint, resolver *bridgeResolver, session
 		return nil, fmt.Errorf("ipc set: %w", err)
 	}
 	heldTun.release()
-	if err := dev.Up(); err != nil {
-		dev.Close()
-		return nil, fmt.Errorf("device up: %w", err)
-	}
-
-	// Protect the bound UDP sockets so WG traffic bypasses our own TUN.
-	protectAwgBind(bind)
 
 	listenAddr := fmt.Sprintf("%s:%d", endpointListenHost(ep.Listen), ep.Port)
 	ln, err := net.Listen("tcp", listenAddr)
@@ -231,9 +312,16 @@ func startOneAwgEndpoint(ep wireproxyEndpoint, resolver *bridgeResolver, session
 		sessions:  sessions,
 		logf:      wireproxyLog,
 	}
-	go runAwgSocks(ln, tnet, udp, newBridgeSocksAuth(ep.Username, ep.Password))
-
-	return &awgRunner{listener: ln, device: dev}, nil
+	runner := &awgRunner{
+		name:     name,
+		listener: ln,
+		device:   dev,
+		bind:     bind,
+		raised:   make(chan struct{}),
+		closed:   make(chan struct{}),
+	}
+	go runner.serve(tnet, udp, newBridgeSocksAuth(ep.Username, ep.Password))
+	return runner, nil
 }
 
 // awgHeldTun keeps the device from reading the tunnel before it is configured.
@@ -343,17 +431,24 @@ func protectAwgBind(bind conn.Bind) {
 	}
 }
 
-// runAwgSocks accepts SOCKS5 clients on ln and forwards each accepted
+// serve accepts SOCKS5 clients, once the device is raised, and forwards each accepted
 // connection through tnet.DialContext, which routes through the userspace
 // AmneziaWG device to the real peer. UDP goes through the same netstack, from
 // the interface addresses (Address = in the INI).
-func runAwgSocks(ln net.Listener, tnet *netstack.Net, udp *bridgeUDP, auth *bridgeSocksAuth) {
+func (r *awgRunner) serve(tnet *netstack.Net, udp *bridgeUDP, auth *bridgeSocksAuth) {
 	for {
-		client, err := ln.Accept()
+		client, err := r.listener.Accept()
 		if err != nil {
 			return
 		}
-		go handleAwgClient(client, tnet, udp, auth)
+		go func() {
+			select {
+			case <-r.raised:
+				handleAwgClient(client, tnet, udp, auth)
+			case <-r.closed:
+				_ = client.Close()
+			}
+		}()
 	}
 }
 

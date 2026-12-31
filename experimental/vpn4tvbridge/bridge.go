@@ -44,6 +44,13 @@ var (
 	StopOutlineHook    func() error
 	StopWireproxyHook  func() error
 	StopOlcrtcHook     func() error
+
+	// An AmneziaWG device keeps one socket to its server. StartWireproxyHook
+	// sets the devices up and opens the SOCKS ports; RaiseWireproxyHook opens
+	// the sockets (StartLate); RebindWireproxyHook opens them anew, on the
+	// interface the computer has moved to (Rebind).
+	RaiseWireproxyHook  func() error
+	RebindWireproxyHook func()
 )
 
 // ProtectHook keeps a bridge socket out of the tunnel where there is no
@@ -179,6 +186,15 @@ func StartLate(config *Config) error {
 	if config == nil {
 		return nil
 	}
+	if len(config.Wireproxy) > 0 && RaiseWireproxyHook != nil {
+		if err := RaiseWireproxyHook(); err != nil {
+			err = E.Cause(err, "vpn4tv: start ", kindWireproxy, " bridge")
+			if !config.leaveOut(kindWireproxy, err) {
+				Stop()
+				return err
+			}
+		}
+	}
 	if len(config.Olcrtc) > 0 {
 		if StartOlcrtcHook == nil {
 			return E.New("vpn4tv: config carries an olcrtc bridge but this binary was built without it")
@@ -198,6 +214,19 @@ func StartLate(config *Config) error {
 		}
 	}
 	return nil
+}
+
+// NeedsRebind reports whether the profile has a bridge that keeps a socket to
+// its server for as long as it runs.
+func (c *Config) NeedsRebind() bool {
+	return c != nil && len(c.Wireproxy) > 0
+}
+
+// Rebind moves such bridges to the network the computer is on now.
+func Rebind() {
+	if RebindWireproxyHook != nil {
+		RebindWireproxyHook()
+	}
 }
 
 // Stop tears down every bridge. Safe to call when nothing is running.

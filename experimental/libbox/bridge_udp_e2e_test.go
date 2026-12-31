@@ -13,8 +13,10 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -22,6 +24,7 @@ import (
 	"github.com/amnezia-vpn/amneziawg-go/v3/device"
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun/netstack"
 	box "github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/experimental/vpn4tvbridge"
 	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -554,6 +557,91 @@ func TestWireproxyBridgeKeepsTheFirstPacket(t *testing.T) {
 		_ = StopWireproxyBridge()
 		// The server takes a second handshake within 20 ms for a flood.
 		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// The desktop daemon starts the bridges before sing-box, and until sing-box runs
+// there is no interface to bind a socket to: every AmneziaWG and WireGuard key
+// ended there with "listen udp4 :0: no route to internet". The ports listen, the
+// clients wait, and the sockets open with StartLate.
+func TestHeldWireproxyBridgeOpensItsSocketsLate(t *testing.T) {
+	ini := startAwg31Server(t)
+	bridgePort := freePort(t)
+	config, _ := json.Marshal(wireproxyConfig{Endpoints: []wireproxyEndpoint{{
+		INI: ini, Port: bridgePort, Listen: "127.0.0.1", Username: "bridge", Password: "pass-1234",
+	}}})
+	server := M.ParseSocksaddrHostPort("127.0.0.1", uint16(bridgePort))
+	echo := M.ParseSocksaddrHostPort("10.77.0.1", 80)
+	var running atomic.Bool
+	var bound atomic.Int32
+	hook := vpn4tvbridge.ProtectHook
+	vpn4tvbridge.ProtectHook = func(string, string, syscall.RawConn) error {
+		if !running.Load() {
+			return errors.New("no route to internet")
+		}
+		bound.Add(1)
+		return nil
+	}
+	defer func() { vpn4tvbridge.ProtectHook = hook }()
+
+	if err := vpn4tvbridge.StartWireproxyHook(string(config)); err != nil {
+		t.Fatalf("the bridge does not start before sing-box: %v", err)
+	}
+	defer StopWireproxyBridge()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tcpRoundTrip(t, server, echo)
+	}()
+	select {
+	case <-done:
+		t.Fatal("a connection got through a device without a socket")
+	case <-time.After(300 * time.Millisecond):
+	}
+	running.Store(true)
+	raised := time.Now()
+	if err := vpn4tvbridge.RaiseWireproxyHook(); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	if took := time.Since(raised); took > 700*time.Millisecond {
+		t.Fatalf("the connection that had waited took %s more", took)
+	}
+	// The computer has moved to another network.
+	before := bound.Load()
+	vpn4tvbridge.Rebind()
+	if bound.Load() == before {
+		t.Fatal("the sockets were not opened anew")
+	}
+	tcpRoundTrip(t, server, echo)
+}
+
+func TestHeldWireproxyBridgeThatCannotOpenItsSockets(t *testing.T) {
+	ini := startAwg31Server(t)
+	bridgePort := freePort(t)
+	config, _ := json.Marshal(wireproxyConfig{Endpoints: []wireproxyEndpoint{{INI: ini, Port: bridgePort, Listen: "127.0.0.1"}}})
+	hook := vpn4tvbridge.ProtectHook
+	vpn4tvbridge.ProtectHook = func(string, string, syscall.RawConn) error { return errors.New("no route to internet") }
+	defer func() { vpn4tvbridge.ProtectHook = hook }()
+	if err := holdWireproxyBridge(string(config)); err != nil {
+		t.Fatal(err)
+	}
+	defer StopWireproxyBridge()
+	client, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", bridgePort))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if err := raiseWireproxyBridge(); err == nil || !strings.Contains(err.Error(), "no route to internet") {
+		t.Fatalf("got %v, want the reason", err)
+	}
+	// Nobody is left waiting.
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := client.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("the waiting client was not let go: %v", err)
+	}
+	if err := raiseWireproxyBridge(); err != nil {
+		t.Fatalf("nothing to raise is not an error: %v", err)
 	}
 }
 
