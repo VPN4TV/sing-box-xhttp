@@ -27,6 +27,8 @@ type SOCKSOutboundOptions struct {
 	Password   string             `json:"password,omitempty"`
 	Network    NetworkList        `json:"network,omitempty"`
 	UDPOverTCP *UDPOverTCPOptions `json:"udp_over_tcp,omitempty"`
+	// VPN4TV: the server takes addresses only in UDP; names are resolved before it, by this DNS server.
+	UDPDomainResolver *DomainResolveOptions `json:"udp_domain_resolver,omitempty"`
 }
 
 type HTTPOutboundOptions struct {
