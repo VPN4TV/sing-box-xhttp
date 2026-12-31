@@ -334,7 +334,7 @@ func handleAwgClient(client net.Conn, tnet *netstack.Net, udp *bridgeUDP, auth *
 	}
 	realDest := request.dest()
 	wireproxyLog("dialing %s via awg netstack", realDest)
-	remote, err := tnet.DialContext(context.Background(), "tcp", realDest)
+	remote, err := dialAwg(tnet, realDest)
 	if err != nil {
 		wireproxyLog("netstack dial(%s) failed: %v", realDest, err)
 		return
@@ -345,6 +345,82 @@ func handleAwgClient(client net.Conn, tnet *netstack.Net, udp *bridgeUDP, auth *
 		return
 	}
 	pipe(client, remote)
+}
+
+// dialAwg opens a TCP connection through the tunnel, as tnet.DialContext does,
+// with the name looked up by awgLookup.
+func dialAwg(tnet *netstack.Net, dest string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(dest)
+	if err != nil {
+		return nil, err
+	}
+	addrs, err := awgLookup(context.Background(), tnet, host)
+	if err != nil {
+		return nil, err
+	}
+	var firstErr error
+	for _, addr := range addrs {
+		c, err := tnet.DialContext(context.Background(), "tcp", net.JoinHostPort(addr, port))
+		if err == nil {
+			return c, nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	if firstErr == nil {
+		firstErr = fmt.Errorf("no address for %s", host)
+	}
+	return nil, firstErr
+}
+
+// awgAskAgain: after how long a name is asked once more when the question
+// before has no answer yet. A variable so tests can shorten it.
+var awgAskAgain = []time.Duration{time.Second, 2 * time.Second}
+
+type awgResolver interface {
+	LookupContextHost(ctx context.Context, host string) ([]string, error)
+}
+
+// awgLookup asks the tunnel's DNS for a name. The netstack's own lookup waits
+// five seconds before it repeats a question, so one lost datagram held a
+// connection that long — and the first datagram through a fresh tunnel is lost
+// at some servers more often than not (measured 2026-12-31: every latency check
+// right after the start came out 5000 ms too long). Here the question is asked
+// again after a second, and once more two seconds later; whichever lookup ends
+// first, with addresses or with an error, is the answer.
+func awgLookup(ctx context.Context, resolver awgResolver, host string) ([]string, error) {
+	type answer struct {
+		addrs []string
+		err   error
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	answers := make(chan answer, 1+len(awgAskAgain))
+	ask := func() {
+		addrs, err := resolver.LookupContextHost(ctx, host)
+		answers <- answer{addrs, err}
+	}
+	go ask()
+	for _, pause := range awgAskAgain {
+		timer := time.NewTimer(pause)
+		select {
+		case a := <-answers:
+			timer.Stop()
+			return a.addrs, a.err
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+			go ask()
+		}
+	}
+	select {
+	case a := <-answers:
+		return a.addrs, a.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // awgResolveTimeout bounds a name lookup through the tunnel; awgNegativeTTL is
@@ -454,7 +530,7 @@ func (s *awgPacketSession) resolve(dest M.Socksaddr) (netip.AddrPort, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), awgResolveTimeout)
 	defer cancel()
 	var name awgName
-	answers, err := s.tnet.LookupContextHost(ctx, dest.Fqdn)
+	answers, err := awgLookup(ctx, s.tnet, dest.Fqdn)
 	if err != nil {
 		name.err = err
 	} else if name.addr = pickAwgAddr(answers); !name.addr.IsValid() {

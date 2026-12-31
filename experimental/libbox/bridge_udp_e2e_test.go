@@ -8,11 +8,13 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -324,9 +326,12 @@ func freeUDPPort(t *testing.T) int {
 	return c.LocalAddr().(*net.UDPAddr).Port
 }
 
-// serveTestDNS answers A queries for names inside the tunnel.
+// serveTestDNS answers A queries for names inside the tunnel. The first
+// question about a name that begins with "lost-" gets no answer, as if the
+// datagram had not arrived.
 func serveTestDNS(c net.PacketConn, names map[string]netip.Addr) {
 	b := make([]byte, 1500)
+	lost := make(map[string]bool)
 	for {
 		n, from, err := c.ReadFrom(b)
 		if err != nil {
@@ -339,6 +344,10 @@ func serveTestDNS(c net.PacketConn, names map[string]netip.Addr) {
 		}
 		question, err := parser.Question()
 		if err != nil {
+			continue
+		}
+		if name := question.Name.String(); strings.HasPrefix(name, "lost-") && !lost[name] {
+			lost[name] = true
 			continue
 		}
 		response := dnsmessage.Message{
@@ -364,7 +373,8 @@ func serveTestDNS(c net.PacketConn, names map[string]netip.Addr) {
 
 // startWireGuardServer runs upstream wireguard-go (not the AmneziaWG fork) on
 // 127.0.0.1 with a netstack behind it serving, at 10.77.0.1: UDP echo on 7, TCP
-// echo on 80 and DNS on 53 (echo.test → 10.77.0.1). Returns the client INI.
+// echo on 80 and DNS on 53 (echo.test, lost-tcp.test and lost-udp.test →
+// 10.77.0.1). Returns the client INI.
 func startWireGuardServer(t *testing.T) string {
 	t.Helper()
 	serverPrivate, serverPublic := x25519Pair(t)
@@ -396,7 +406,7 @@ func startWireGuardServer(t *testing.T) string {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { dns.Close() })
-	go serveTestDNS(dns, map[string]netip.Addr{"echo.test.": serverIP})
+	go serveTestDNS(dns, map[string]netip.Addr{"echo.test.": serverIP, "lost-tcp.test.": serverIP, "lost-udp.test.": serverIP})
 	tcpEcho, err := tnet.ListenTCPAddrPort(netip.AddrPortFrom(serverIP, 80))
 	if err != nil {
 		t.Fatal(err)
@@ -459,6 +469,84 @@ func TestWireproxyBridgeUDPThroughWireGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 	echoThrough(t, "udp over tcp after drops", conn, echo, echo)
+}
+
+// A question lost on the way to the tunnel's DNS is asked again within a second
+// or so: the netstack alone waits five.
+func TestWireproxyBridgeAsksALostNameAgain(t *testing.T) {
+	ini := startWireGuardServer(t)
+	bridgePort := freePort(t)
+	config, _ := json.Marshal(wireproxyConfig{Endpoints: []wireproxyEndpoint{{
+		INI: ini, Port: bridgePort, Listen: "127.0.0.1", Username: "bridge", Password: "pass-1234",
+		// udpSessions opens an association too.
+		UDPAssociate: true,
+	}}})
+	if err := StartWireproxyBridge(string(config)); err != nil {
+		t.Fatal(err)
+	}
+	defer StopWireproxyBridge()
+	server := M.ParseSocksaddrHostPort("127.0.0.1", uint16(bridgePort))
+
+	start := time.Now()
+	tcpRoundTrip(t, server, M.ParseSocksaddrHostPort("lost-tcp.test", 80))
+	if took := time.Since(start); took > 3*time.Second {
+		t.Fatalf("a TCP connection by a name whose first question was lost took %s", took)
+	}
+	lost := M.ParseSocksaddrHostPort("lost-udp.test", 7)
+	session := udpSessions(t, server, lost)["udp over tcp"]
+	start = time.Now()
+	echoThrough(t, "udp over tcp", session, lost, M.ParseSocksaddrHostPort("10.77.0.1", 7))
+	if took := time.Since(start); took > 3*time.Second {
+		t.Fatalf("UDP to a name whose first question was lost took %s", took)
+	}
+}
+
+// lateResolver answers the question of the given number, and leaves the earlier
+// ones hanging until they are given up.
+type lateResolver struct {
+	answers int
+	err     error
+	asked   atomic.Int32
+}
+
+func (r *lateResolver) LookupContextHost(ctx context.Context, _ string) ([]string, error) {
+	if int(r.asked.Add(1)) < r.answers {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return []string{"192.0.2.1"}, r.err
+}
+
+func TestAwgLookup(t *testing.T) {
+	pauses := awgAskAgain
+	awgAskAgain = []time.Duration{40 * time.Millisecond, 40 * time.Millisecond}
+	defer func() { awgAskAgain = pauses }()
+	noSuchName := &net.DNSError{Err: "no such host", IsNotFound: true}
+	for name, test := range map[string]struct {
+		answers int   // the number of the question that is answered
+		answer  error // with this error, or with an address
+		asked   int32
+		err     error
+	}{
+		"answered at once: one question":            {1, nil, 1, nil},
+		"no such name: an answer too, asked once":   {1, noSuchName, 1, noSuchName},
+		"the first question lost: the second":       {2, nil, 2, nil},
+		"two questions lost: the third":             {3, nil, 3, nil},
+		"nothing comes: until the lookup's own end": {9, nil, 3, context.DeadlineExceeded},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+			defer cancel()
+			resolver := &lateResolver{answers: test.answers, err: test.answer}
+			addrs, err := awgLookup(ctx, resolver, "echo.test")
+			if !errors.Is(err, test.err) || (err == nil && len(addrs) != 1) {
+				t.Fatalf("got %v, %v; want error %v", addrs, err, test.err)
+			}
+			if asked := resolver.asked.Load(); asked != test.asked {
+				t.Fatalf("asked %d times, want %d", asked, test.asked)
+			}
+		})
+	}
 }
 
 // ---- what the endpoints serve unless asked ----
