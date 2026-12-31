@@ -15,6 +15,7 @@ import (
 
 	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
 	"github.com/amnezia-vpn/amneziawg-go/v3/device"
+	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun/netstack"
 	wireproxy "github.com/artem-russkikh/wireproxy-awg"
 	"github.com/go-ini/ini"
@@ -202,11 +203,13 @@ func startOneAwgEndpoint(ep wireproxyEndpoint, resolver *bridgeResolver, session
 			wireproxyLog("wg ERR: "+format, args...)
 		},
 	}
-	dev := device.NewDevice(tunDev, bind, wgLogger)
+	heldTun := newAwgHeldTun(tunDev)
+	dev := device.NewDevice(heldTun, bind, wgLogger)
 	if err := dev.IpcSet(ipcRequest.IpcRequest); err != nil {
 		dev.Close()
 		return nil, fmt.Errorf("ipc set: %w", err)
 	}
+	heldTun.release()
 	if err := dev.Up(); err != nil {
 		dev.Close()
 		return nil, fmt.Errorf("device up: %w", err)
@@ -231,6 +234,46 @@ func startOneAwgEndpoint(ep wireproxyEndpoint, resolver *bridgeResolver, session
 	go runAwgSocks(ln, tnet, udp, newBridgeSocksAuth(ep.Username, ep.Password))
 
 	return &awgRunner{listener: ln, device: dev}, nil
+}
+
+// awgHeldTun keeps the device from reading the tunnel before it is configured.
+//
+// amneziawg-go (v3.1.20260814, and master as of November 2026) starts its
+// reader in NewDevice, before IpcSet. The reader takes the transport padding
+// (S4) and the read offset that follows from it, and then waits for a packet:
+// the first packet of the tunnel went out with the padding the device had
+// before it was configured, none, and the server threw it away without a word.
+// Three starts out of four, unless the reader happened to be slower than
+// IpcSet. Here the first read waits for the configuration and returns nothing,
+// so the reader goes round and takes the padding anew.
+type awgHeldTun struct {
+	tun.Device
+	configured chan struct{}
+	once       sync.Once
+	passed     bool // touched by the device's reader only
+}
+
+func newAwgHeldTun(device tun.Device) *awgHeldTun {
+	return &awgHeldTun{Device: device, configured: make(chan struct{})}
+}
+
+// release lets the reader go; the device is configured, or closing.
+func (t *awgHeldTun) release() {
+	t.once.Do(func() { close(t.configured) })
+}
+
+func (t *awgHeldTun) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
+	if !t.passed {
+		<-t.configured
+		t.passed = true
+		return 0, nil
+	}
+	return t.Device.Read(bufs, sizes, offset)
+}
+
+func (t *awgHeldTun) Close() error {
+	t.release()
+	return t.Device.Close()
 }
 
 // resolveAwgEndpoints writes the address of every [Peer] Endpoint given by
@@ -376,11 +419,9 @@ type awgResolver interface {
 
 // awgLookup asks the tunnel's DNS for a name. The netstack's own lookup waits
 // five seconds before it repeats a question, so one lost datagram held a
-// connection that long — and the first datagram through a fresh tunnel is lost
-// at some servers more often than not (measured 2026-12-31: every latency check
-// right after the start came out 5000 ms too long). Here the question is asked
-// again after a second, and once more two seconds later; whichever lookup ends
-// first, with addresses or with an error, is the answer.
+// connection that long. Here the question is asked again after a second, and
+// once more two seconds later; whichever lookup ends first, with addresses or
+// with an error, is the answer.
 func awgLookup(ctx context.Context, resolver awgResolver, host string) ([]string, error) {
 	type answer struct {
 		addrs []string
