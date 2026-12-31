@@ -289,6 +289,7 @@ func (i *Instance) Start() error {
 	if err := vpn4tvbridge.Start(i.bridgeConfig); err != nil {
 		return err
 	}
+	i.logBridgesLeftOut()
 	err := i.instance.Start()
 	if err != nil {
 		vpn4tvbridge.Stop()
@@ -301,7 +302,14 @@ func (i *Instance) Start() error {
 		_ = i.instance.Close()
 		return err
 	}
+	i.logBridgesLeftOut()
 	return nil
+}
+
+func (i *Instance) logBridgesLeftOut() {
+	for _, err := range i.bridgeConfig.LeftOut() {
+		log.Warn(err, "; the VPN goes on with the other servers")
+	}
 }
 
 func (i *Instance) Close() error {

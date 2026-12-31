@@ -444,11 +444,16 @@ func StartTrustTunnel(configJSON string) error {
 	if workDir == "" {
 		workDir, _ = os.Getwd()
 	}
+	// A link that cannot be read leaves its server out, the others work; see servers.go.
+	var firstErr error
 	for index, endpoint := range config.Endpoints {
 		link, err := DecodeDeepLink(endpoint.URL)
 		if err != nil {
-			stopTrustTunnelLocked()
-			return fmt.Errorf("trusttunnel: endpoint %d: %w", index, err)
+			fmt.Fprintf(os.Stderr, "trusttunnel: endpoint %d (port %d) left out: %v\n", index, endpoint.Port, err)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("trusttunnel: endpoint %d: %w", index, err)
+			}
+			continue
 		}
 		listen := endpoint.Listen
 		if listen == "" {
@@ -479,6 +484,9 @@ func StartTrustTunnel(configJSON string) error {
 			return fmt.Errorf("trusttunnel: endpoint %d: start %s: %w", index, binary, err)
 		}
 		trustTunnelProcesses = append(trustTunnelProcesses, &trustTunnelProcess{command: command, configPath: configPath})
+	}
+	if len(trustTunnelProcesses) == 0 {
+		return firstErr
 	}
 	return nil
 }

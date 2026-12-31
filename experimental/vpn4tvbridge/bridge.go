@@ -71,6 +71,11 @@ type Config struct {
 	// TrustTunnel: the official CLI as a child process, desktop only (see
 	// trusttunnel.go). Started late like olcrtc — it dials out at once.
 	TrustTunnel json.RawMessage `json:"trusttunnel,omitempty"`
+
+	// See servers.go.
+	servers map[string]int
+	failed  []string
+	leftOut []error
 }
 
 // IsEmpty reports whether there is nothing to start.
@@ -100,13 +105,10 @@ func Extract(configContent string) (string, *Config, error) {
 	if err = json.Unmarshal(raw, &config); err != nil {
 		return string(cleaned), nil, E.Cause(err, "vpn4tv: parse bridge config")
 	}
+	config.countServers(root)
 	return string(cleaned), &config, nil
 }
 
-// Start brings up every bridge present in the config. Bridges are process-wide
-// singletons in libbox, so starting replaces whatever ran before. On the first
-// failure the already-started bridges are stopped again, so a failed start
-// never leaves half a chain running.
 // Attach puts the bridge configs back into a config that Extract stripped.
 // Formatting a profile must not silently drop them: the client stores what it
 // gets back, and the bridges would be gone from the next start onwards.
@@ -130,32 +132,40 @@ func Attach(configContent string, config *Config) (string, error) {
 	return string(out), nil
 }
 
+// Start brings up every bridge present in the config. Bridges are process-wide
+// singletons in libbox, so starting replaces whatever ran before. A bridge that
+// does not start is left out while the profile has other servers (LeftOut says
+// which); without them the bridges already started are stopped again, so a failed
+// start never leaves half a chain running.
 func Start(config *Config) error {
 	if config.IsEmpty() {
 		return nil
 	}
+	config.failed, config.leftOut = nil, nil
 	// The hooks are installed by experimental/libbox. A binary that carries
 	// bridge configs but never linked libbox would otherwise start with the
 	// socks outbounds pointing at nothing — fail loudly instead.
 	if StartXrayHook == nil && StartOutlineHook == nil && StartWireproxyHook == nil && StartOlcrtcHook == nil {
 		return E.New("vpn4tv: config carries bridges but no bridge runtime is linked into this binary")
 	}
-	if len(config.Xray) > 0 && StartXrayHook != nil {
-		if err := StartXrayHook(string(config.Xray)); err != nil {
-			Stop()
-			return E.Cause(err, "vpn4tv: start xray bridge")
+	for _, bridge := range []struct {
+		kind    string
+		content json.RawMessage
+		start   func(configJSON string) error
+	}{
+		{kindXray, config.Xray, StartXrayHook},
+		{kindOutline, config.Outline, StartOutlineHook},
+		{kindWireproxy, config.Wireproxy, StartWireproxyHook},
+	} {
+		if len(bridge.content) == 0 || bridge.start == nil {
+			continue
 		}
-	}
-	if len(config.Outline) > 0 && StartOutlineHook != nil {
-		if err := StartOutlineHook(string(config.Outline)); err != nil {
-			Stop()
-			return E.Cause(err, "vpn4tv: start outline bridge")
-		}
-	}
-	if len(config.Wireproxy) > 0 && StartWireproxyHook != nil {
-		if err := StartWireproxyHook(string(config.Wireproxy)); err != nil {
-			Stop()
-			return E.Cause(err, "vpn4tv: start wireproxy bridge")
+		if err := bridge.start(string(bridge.content)); err != nil {
+			err = E.Cause(err, "vpn4tv: start ", bridge.kind, " bridge")
+			if !config.leaveOut(bridge.kind, err) {
+				Stop()
+				return err
+			}
 		}
 	}
 	return nil
@@ -180,8 +190,11 @@ func StartLate(config *Config) error {
 	}
 	if len(config.TrustTunnel) > 0 {
 		if err := StartTrustTunnel(string(config.TrustTunnel)); err != nil {
-			Stop()
-			return E.Cause(err, "vpn4tv: start trusttunnel bridge")
+			err = E.Cause(err, "vpn4tv: start trusttunnel bridge")
+			if !config.leaveOut(kindTrustTunnel, err) {
+				Stop()
+				return err
+			}
 		}
 	}
 	return nil
