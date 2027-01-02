@@ -138,7 +138,13 @@ func (s *StartedService) CheckConfig(ctx context.Context, configContent string) 
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithCancel(ctx)
+	// VPN4TV: with services of its own, as newInstance. The instance registers
+	// its managers in the context; two checks at once in one process replaced
+	// each other's, and a healthy profile was refused with «domain resolver not
+	// found» or «rule-set not found». The desktop client checks the keys it
+	// refreshes side by side, and takes such an error for a server the core
+	// cannot set up: it left the server out of the key until the next refresh.
+	ctx, cancel := context.WithCancel(service.ExtendContext(ctx))
 	defer cancel()
 	instance, err := box.New(box.Options{
 		Context: ctx,
