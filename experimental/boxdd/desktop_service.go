@@ -82,6 +82,7 @@ func (s *desktopService) StartService(ctx context.Context, request *StartService
 	}
 	mergedOptions := currentOptions
 	mergedOptions.WasRunning = true
+	mergedOptions.Hung = false
 	if request.Options != nil {
 		mergedOptions.OOMKillerEnabled = request.Options.OomKillerEnabled
 		mergedOptions.OOMKillerDisabled = request.Options.OomKillerDisabled

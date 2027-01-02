@@ -170,6 +170,9 @@ func (d *Daemon) restore() {
 	err = d.startServiceLocked(d.ctx, ownerUserID, configContent, options)
 	if err != nil {
 		d.logger.Error("restore service: ", err)
+	} else if options.Hung {
+		options.Hung = false
+		_ = saveStartOptions(ownerUserID, options)
 	}
 }
 
@@ -220,7 +223,9 @@ func (d *Daemon) startServiceLocked(ctx context.Context, ownerUserID string, con
 		}
 	}
 	openTunnelFirewall(configContent)
+	done := watchLifecycle(ownerUserID, "start", startLimit, false)
 	err = d.startedService.StartOrReloadService(ctx, configContent, nil)
+	done()
 	if err != nil && d.platform != nil {
 		return E.Errors(err, d.platform.ResetPlatformOptions())
 	}
@@ -239,7 +244,9 @@ func (d *Daemon) stopServiceLocked(ownerUserID string) error {
 		}
 	}
 	if d.startedService.Instance() != nil {
+		done := watchLifecycle(ownerUserID, "stop", stopLimit, true)
 		err = d.startedService.CloseService()
+		done()
 		if err != nil {
 			return err
 		}

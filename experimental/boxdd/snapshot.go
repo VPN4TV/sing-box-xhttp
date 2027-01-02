@@ -18,7 +18,9 @@ const (
 )
 
 type startOptions struct {
-	WasRunning         bool  `json:"was_running"`
+	WasRunning bool `json:"was_running"`
+	// VPN4TV: the last start hung (lifecycle_watch.go).
+	Hung               bool  `json:"hung,omitempty"`
 	OOMKillerEnabled   bool  `json:"oom_killer_enabled"`
 	OOMKillerDisabled  bool  `json:"oom_killer_disabled"`
 	OOMMemoryLimit     int64 `json:"oom_memory_limit"`
