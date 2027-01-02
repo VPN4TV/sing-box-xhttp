@@ -79,6 +79,8 @@ message StartOptions {
   bool oom_killer_enabled = 1;
   bool oom_killer_disabled = 2;
   int64 oom_memory_limit = 3;
+  // VPN4TV: no internet past the VPN while the connection is to be up.
+  bool kill_switch = 4;
 }
 
 message ConfigContent {

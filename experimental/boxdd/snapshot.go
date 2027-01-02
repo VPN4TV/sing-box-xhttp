@@ -20,7 +20,11 @@ const (
 type startOptions struct {
 	WasRunning bool `json:"was_running"`
 	// VPN4TV: the last start hung (lifecycle_watch.go).
-	Hung               bool  `json:"hung,omitempty"`
+	Hung bool `json:"hung,omitempty"`
+	// VPN4TV: no internet past the VPN (kill_switch.go).
+	KillSwitch bool `json:"kill_switch,omitempty"`
+	// How many times in a row the connection was brought back.
+	Restores           int   `json:"restores,omitempty"`
 	OOMKillerEnabled   bool  `json:"oom_killer_enabled"`
 	OOMKillerDisabled  bool  `json:"oom_killer_disabled"`
 	OOMMemoryLimit     int64 `json:"oom_memory_limit"`

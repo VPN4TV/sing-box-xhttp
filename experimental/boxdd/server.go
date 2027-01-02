@@ -122,6 +122,14 @@ func (d *Daemon) restore() {
 	if d.closed {
 		return
 	}
+	// The daemon before this one may have left the block up. It stays only over
+	// a connection that is brought back.
+	restored := false
+	defer func() {
+		if !restored {
+			releaseKillSwitch()
+		}
+	}()
 	ownerState, err := loadOwnerState()
 	if err != nil {
 		if !os.IsNotExist(err) {
@@ -167,11 +175,16 @@ func (d *Daemon) restore() {
 		return
 	}
 	d.logger.Info("restoring service")
-	err = d.startServiceLocked(d.ctx, ownerUserID, configContent, options)
+	err = d.startServiceLocked(d.ctx, ownerUserID, configContent, countRestore(ownerUserID, options))
 	if err != nil {
 		d.logger.Error("restore service: ", err)
-	} else if options.Hung {
+		return
+	}
+	restored = true
+	d.settleRestore(ownerUserID)
+	if options.Hung {
 		options.Hung = false
+		options.Restores++
 		_ = saveStartOptions(ownerUserID, options)
 	}
 }
@@ -223,6 +236,10 @@ func (d *Daemon) startServiceLocked(ctx context.Context, ownerUserID string, con
 		}
 	}
 	openTunnelFirewall(configContent)
+	err = setKillSwitch(configContent, options.KillSwitch)
+	if err != nil {
+		return err
+	}
 	done := watchLifecycle(ownerUserID, "start", startLimit, false)
 	err = d.startedService.StartOrReloadService(ctx, configContent, nil)
 	done()
@@ -252,6 +269,7 @@ func (d *Daemon) stopServiceLocked(ownerUserID string) error {
 		}
 	}
 	closeTunnelFirewall()
+	releaseKillSwitch()
 	directory := userWorkingDirectory(ownerUserID)
 	crashReportError := tagUnownedReports(filepath.Join(directory, crashReportsDirectoryName), ownerUserID)
 	if crashReportError != nil {
@@ -276,6 +294,7 @@ func (d *Daemon) Close() {
 	}
 	_ = d.startedService.CloseService()
 	closeTunnelFirewall()
+	releaseKillSwitch()
 	d.startedService.Close()
 	if d.platform != nil {
 		_ = d.platform.Close()

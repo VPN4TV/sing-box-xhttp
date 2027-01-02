@@ -452,8 +452,10 @@ type StartOptions struct {
 	OomKillerEnabled  bool                   `protobuf:"varint,1,opt,name=oom_killer_enabled,json=oomKillerEnabled,proto3" json:"oom_killer_enabled,omitempty"`
 	OomKillerDisabled bool                   `protobuf:"varint,2,opt,name=oom_killer_disabled,json=oomKillerDisabled,proto3" json:"oom_killer_disabled,omitempty"`
 	OomMemoryLimit    int64                  `protobuf:"varint,3,opt,name=oom_memory_limit,json=oomMemoryLimit,proto3" json:"oom_memory_limit,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// VPN4TV: no internet past the VPN while the connection is to be up.
+	KillSwitch    bool `protobuf:"varint,4,opt,name=kill_switch,json=killSwitch,proto3" json:"kill_switch,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *StartOptions) Reset() {
@@ -505,6 +507,13 @@ func (x *StartOptions) GetOomMemoryLimit() int64 {
 		return x.OomMemoryLimit
 	}
 	return 0
+}
+
+func (x *StartOptions) GetKillSwitch() bool {
+	if x != nil {
+		return x.KillSwitch
+	}
+	return false
 }
 
 type ConfigContent struct {
@@ -1631,11 +1640,13 @@ const file_experimental_boxdd_desktop_service_proto_rawDesc = "" +
 	"\townership\x18\x02 \x01(\x0e2\x18.desktop.DaemonOwnershipR\townership\"m\n" +
 	"\x13StartServiceRequest\x12%\n" +
 	"\x0econfig_content\x18\x01 \x01(\tR\rconfigContent\x12/\n" +
-	"\aoptions\x18\x02 \x01(\v2\x15.desktop.StartOptionsR\aoptions\"\x96\x01\n" +
+	"\aoptions\x18\x02 \x01(\v2\x15.desktop.StartOptionsR\aoptions\"\xb7\x01\n" +
 	"\fStartOptions\x12,\n" +
 	"\x12oom_killer_enabled\x18\x01 \x01(\bR\x10oomKillerEnabled\x12.\n" +
 	"\x13oom_killer_disabled\x18\x02 \x01(\bR\x11oomKillerDisabled\x12(\n" +
-	"\x10oom_memory_limit\x18\x03 \x01(\x03R\x0eoomMemoryLimit\")\n" +
+	"\x10oom_memory_limit\x18\x03 \x01(\x03R\x0eoomMemoryLimit\x12\x1f\n" +
+	"\vkill_switch\x18\x04 \x01(\bR\n" +
+	"killSwitch\")\n" +
 	"\rConfigContent\x12\x18\n" +
 	"\acontent\x18\x01 \x01(\tR\acontent\"\xb0\x02\n" +
 	"\x0eProfileContent\x120\n" +
@@ -1765,46 +1776,43 @@ func file_experimental_boxdd_desktop_service_proto_rawDescGZIP() []byte {
 	return file_experimental_boxdd_desktop_service_proto_rawDescData
 }
 
-var (
-	file_experimental_boxdd_desktop_service_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-	file_experimental_boxdd_desktop_service_proto_msgTypes  = make([]protoimpl.MessageInfo, 27)
-	file_experimental_boxdd_desktop_service_proto_goTypes   = []any{
-		(DaemonOwnership)(0),                        // 0: desktop.DaemonOwnership
-		(InstallUpdateResult)(0),                    // 1: desktop.InstallUpdateResult
-		(ProfileContent_Type)(0),                    // 2: desktop.ProfileContent.Type
-		(*ArchiveReportRequest)(nil),                // 3: desktop.ArchiveReportRequest
-		(*StandaloneNetworkQualityTestRequest)(nil), // 4: desktop.StandaloneNetworkQualityTestRequest
-		(*StandaloneSTUNTestRequest)(nil),           // 5: desktop.StandaloneSTUNTestRequest
-		(*DaemonInfo)(nil),                          // 6: desktop.DaemonInfo
-		(*StartServiceRequest)(nil),                 // 7: desktop.StartServiceRequest
-		(*StartOptions)(nil),                        // 8: desktop.StartOptions
-		(*ConfigContent)(nil),                       // 9: desktop.ConfigContent
-		(*ProfileContent)(nil),                      // 10: desktop.ProfileContent
-		(*ProfileData)(nil),                         // 11: desktop.ProfileData
-		(*WorkingDirectoryInfo)(nil),                // 12: desktop.WorkingDirectoryInfo
-		(*CrashReportList)(nil),                     // 13: desktop.CrashReportList
-		(*CrashReportEntry)(nil),                    // 14: desktop.CrashReportEntry
-		(*CrashReportRequest)(nil),                  // 15: desktop.CrashReportRequest
-		(*CrashReportExportRequest)(nil),            // 16: desktop.CrashReportExportRequest
-		(*CrashReportContent)(nil),                  // 17: desktop.CrashReportContent
-		(*CrashReportFile)(nil),                     // 18: desktop.CrashReportFile
-		(*CrashReportArchive)(nil),                  // 19: desktop.CrashReportArchive
-		(*OOMReportList)(nil),                       // 20: desktop.OOMReportList
-		(*OOMReportEntry)(nil),                      // 21: desktop.OOMReportEntry
-		(*OOMReportRequest)(nil),                    // 22: desktop.OOMReportRequest
-		(*OOMReportExportRequest)(nil),              // 23: desktop.OOMReportExportRequest
-		(*OOMReportContent)(nil),                    // 24: desktop.OOMReportContent
-		(*OOMReportFile)(nil),                       // 25: desktop.OOMReportFile
-		(*SecuritySettings)(nil),                    // 26: desktop.SecuritySettings
-		(*SetInsecureModeEnabledRequest)(nil),       // 27: desktop.SetInsecureModeEnabledRequest
-		(*InstallUpdateRequest)(nil),                // 28: desktop.InstallUpdateRequest
-		(*InstallUpdateResponse)(nil),               // 29: desktop.InstallUpdateResponse
-		(*emptypb.Empty)(nil),                       // 30: google.protobuf.Empty
-		(*daemon.NetworkQualityTestProgress)(nil),   // 31: daemon.NetworkQualityTestProgress
-		(*daemon.STUNTestProgress)(nil),             // 32: daemon.STUNTestProgress
-	}
-)
-
+var file_experimental_boxdd_desktop_service_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
+var file_experimental_boxdd_desktop_service_proto_msgTypes = make([]protoimpl.MessageInfo, 27)
+var file_experimental_boxdd_desktop_service_proto_goTypes = []any{
+	(DaemonOwnership)(0),                        // 0: desktop.DaemonOwnership
+	(InstallUpdateResult)(0),                    // 1: desktop.InstallUpdateResult
+	(ProfileContent_Type)(0),                    // 2: desktop.ProfileContent.Type
+	(*ArchiveReportRequest)(nil),                // 3: desktop.ArchiveReportRequest
+	(*StandaloneNetworkQualityTestRequest)(nil), // 4: desktop.StandaloneNetworkQualityTestRequest
+	(*StandaloneSTUNTestRequest)(nil),           // 5: desktop.StandaloneSTUNTestRequest
+	(*DaemonInfo)(nil),                          // 6: desktop.DaemonInfo
+	(*StartServiceRequest)(nil),                 // 7: desktop.StartServiceRequest
+	(*StartOptions)(nil),                        // 8: desktop.StartOptions
+	(*ConfigContent)(nil),                       // 9: desktop.ConfigContent
+	(*ProfileContent)(nil),                      // 10: desktop.ProfileContent
+	(*ProfileData)(nil),                         // 11: desktop.ProfileData
+	(*WorkingDirectoryInfo)(nil),                // 12: desktop.WorkingDirectoryInfo
+	(*CrashReportList)(nil),                     // 13: desktop.CrashReportList
+	(*CrashReportEntry)(nil),                    // 14: desktop.CrashReportEntry
+	(*CrashReportRequest)(nil),                  // 15: desktop.CrashReportRequest
+	(*CrashReportExportRequest)(nil),            // 16: desktop.CrashReportExportRequest
+	(*CrashReportContent)(nil),                  // 17: desktop.CrashReportContent
+	(*CrashReportFile)(nil),                     // 18: desktop.CrashReportFile
+	(*CrashReportArchive)(nil),                  // 19: desktop.CrashReportArchive
+	(*OOMReportList)(nil),                       // 20: desktop.OOMReportList
+	(*OOMReportEntry)(nil),                      // 21: desktop.OOMReportEntry
+	(*OOMReportRequest)(nil),                    // 22: desktop.OOMReportRequest
+	(*OOMReportExportRequest)(nil),              // 23: desktop.OOMReportExportRequest
+	(*OOMReportContent)(nil),                    // 24: desktop.OOMReportContent
+	(*OOMReportFile)(nil),                       // 25: desktop.OOMReportFile
+	(*SecuritySettings)(nil),                    // 26: desktop.SecuritySettings
+	(*SetInsecureModeEnabledRequest)(nil),       // 27: desktop.SetInsecureModeEnabledRequest
+	(*InstallUpdateRequest)(nil),                // 28: desktop.InstallUpdateRequest
+	(*InstallUpdateResponse)(nil),               // 29: desktop.InstallUpdateResponse
+	(*emptypb.Empty)(nil),                       // 30: google.protobuf.Empty
+	(*daemon.NetworkQualityTestProgress)(nil),   // 31: daemon.NetworkQualityTestProgress
+	(*daemon.STUNTestProgress)(nil),             // 32: daemon.STUNTestProgress
+}
 var file_experimental_boxdd_desktop_service_proto_depIdxs = []int32{
 	0,  // 0: desktop.DaemonInfo.ownership:type_name -> desktop.DaemonOwnership
 	8,  // 1: desktop.StartServiceRequest.options:type_name -> desktop.StartOptions

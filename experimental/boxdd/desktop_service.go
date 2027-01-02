@@ -83,10 +83,12 @@ func (s *desktopService) StartService(ctx context.Context, request *StartService
 	mergedOptions := currentOptions
 	mergedOptions.WasRunning = true
 	mergedOptions.Hung = false
+	mergedOptions.Restores = 0
 	if request.Options != nil {
 		mergedOptions.OOMKillerEnabled = request.Options.OomKillerEnabled
 		mergedOptions.OOMKillerDisabled = request.Options.OomKillerDisabled
 		mergedOptions.OOMMemoryLimit = request.Options.OomMemoryLimit
+		mergedOptions.KillSwitch = request.Options.KillSwitch
 	}
 	err = s.daemon.startServiceLocked(ctx, identity.UserID, request.ConfigContent, mergedOptions)
 	if err != nil {
@@ -286,6 +288,7 @@ func (d *Daemon) cleanFailedStartLocked(ownerUserID string, options startOptions
 		_ = d.startedService.CloseService()
 	}
 	closeTunnelFirewall()
+	releaseKillSwitch()
 	directory := userWorkingDirectory(ownerUserID)
 	crashReportError := tagUnownedReports(filepath.Join(directory, crashReportsDirectoryName), ownerUserID)
 	oomReportError := tagUnownedReports(filepath.Join(directory, oomReportsDirectoryName), ownerUserID)
